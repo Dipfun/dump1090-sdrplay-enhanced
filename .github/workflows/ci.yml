@@ -1,0 +1,54 @@
+# Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librtlsdr-dev libusb-1.0-0-dev pkg-config
+
+      - name: Build and test (RTL-SDR only, SDRPLAY=0)
+        run: |
+          make clean
+          make SDRPLAY=0 all faup1090 crctests test
+
+      - name: Install SDRplay API 3.15.2 locally
+        run: |
+          mkdir -p "$HOME/.local/include" "$HOME/.local/lib"
+          tmp_dir="$(mktemp -d)"
+          curl -fsSL "https://www.sdrplay.com/software/SDRplay_RSP_API-Linux-3.15.2.run" -o "$tmp_dir/installer.run"
+          sh "$tmp_dir/installer.run" --nox11 --noexec --target "$tmp_dir/unpacked" >/dev/null
+          cp -f "$tmp_dir/unpacked/inc/"*.h "$HOME/.local/include/"
+          cp -f "$tmp_dir/unpacked/amd64/libsdrplay_api.so.3.15" "$HOME/.local/lib/"
+          ln -sfn libsdrplay_api.so.3.15 "$HOME/.local/lib/libsdrplay_api.so.3"
+          ln -sfn libsdrplay_api.so.3 "$HOME/.local/lib/libsdrplay_api.so"
+          rm -rf "$tmp_dir"
+
+      - name: Build and test (RTL-SDR + SDRplay, SDRPLAY=1)
+        env:
+          CPATH: ${{ github.workspace }}:${{ runner.home }}/.local/include
+          LIBRARY_PATH: ${{ runner.home }}/.local/lib
+          LD_LIBRARY_PATH: ${{ runner.home }}/.local/lib
+        run: |
+          export CPATH="$HOME/.local/include"
+          export LIBRARY_PATH="$HOME/.local/lib"
+          export LD_LIBRARY_PATH="$HOME/.local/lib"
+          make clean
+          make SDRPLAY=1 all faup1090 crctests test
+
+      - name: Check web JavaScript and Python tool syntax
+        run: |
+          for f in public_html/*.js; do node --check "$f"; done
+          python3 -m py_compile tools/vrs-basicaircraft-to-json.py tools/extract-icao-ranges.py

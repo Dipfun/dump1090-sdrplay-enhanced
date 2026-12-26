@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // --------------------------------------------------------
 //
 // This file is to configure the configurable settings.
@@ -113,9 +114,6 @@ ShowFlags = true;
 // Path to country flags (can be a relative or absolute URL; include a trailing /)
 FlagPath = "flags-tiny/";
 
-// Set to true to enable the ChartBundle base layers (US coverage only)
-ChartBundleLayers = true;
-
 // Provide a Bing Maps API key here to enable the Bing imagery layer.
 // You can obtain a free key (with usage limits) at
 // https://www.bingmapsportal.com/ (you need a "basic key")
@@ -124,12 +122,3 @@ ChartBundleLayers = true;
 //   BingMapsAPIKey = "your key here";
 //
 BingMapsAPIKey = null;
-
-// Provide a Mapzen API key here to enable the Mapzen vector tile layer.
-// You can obtain a free key at https://mapzen.com/developers/
-// (you need a "vector tiles" key)
-//
-// Be sure to quote your key:
-//   MapzenAPIKey = "your key here";
-//
-MapzenAPIKey = null;

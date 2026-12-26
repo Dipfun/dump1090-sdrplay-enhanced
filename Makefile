@@ -1,13 +1,13 @@
+# Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 #
 # When building a package or installing otherwise in the system, make
 # sure that the variable PREFIX is defined, e.g. make PREFIX=/usr/local
 #
 PROGNAME=dump1090
-SDRPLAY=1
+SDRPLAY?=1
 DUMP1090_VERSION="dump1090_mutability_sdrplay"
 
-# Path to rtlsdr library ** ADD PATH TO RTL-SDR librtlsdr.pc file **
-PKG_CONFIG_PATH=
+# Path to rtlsdr library (set PKG_CONFIG_PATH in environment if librtlsdr.pc is in a custom location)
 LIBS_RTL=`pkg-config --libs librtlsdr`
 
 ifndef DUMP1090_VERSION
@@ -20,12 +20,13 @@ SHAREDIR=$(PREFIX)/share/$(PROGNAME)
 EXTRACFLAGS=-DHTMLPATH=\"$(SHAREDIR)\"
 endif
 
-ifdef SDRPLAY
+ifneq ($(filter-out 0,$(SDRPLAY)),)
 SDRPLAY_CFLAGS=-DSDRPLAY
+SDRPLAY_LIBS+=-lsdrplay_api
 # path to API files
 # the following is for building on Windows under CygWin
 # uncomment as necessary
-#SDRPLAY_LIBS=-L"/cygdrive/c/program files/sdrplay/api/x86"
+#SDRPLAY_LIBS+=-L"/cygdrive/c/program files/sdrplay/api/x86"
 #SDRPLAY_CFLAGS+=-I"/cygdrive/c/program files/sdrplay/api/inc"
 endif
 
@@ -33,7 +34,7 @@ CPPFLAGS+=-fcommon
 CPPFLAGS+=-DMODES_DUMP1090_VERSION=\"$(DUMP1090_VERSION)\"
 CFLAGS+= -O2 -g -Wall -Werror -W
 CFLAGS+=$(SDRPLAY_CFLAGS)
-LIBS=$(SDRPLAY_LIBS) $(LIBS_RTL) -lsdrplay_api -lpthread -lm -lrtlsdr
+LIBS=$(SDRPLAY_LIBS) $(LIBS_RTL) -lpthread -lm -lrtlsdr
 CC=gcc
 
 UNAME := $(shell uname)
@@ -76,13 +77,16 @@ faup1090: faup1090.o anet.o mode_ac.o mode_s.o net_io.o crc.o stats.o cpr.o icao
 	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
 
 clean:
-	rm -f *.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o dump1090 view1090 faup1090 cprtests crctests
+	rm -f *.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o dump1090 view1090 faup1090 cprtests crctests demod8000tests
 
-test: cprtests
-	./cprtests
+test: dump1090 cprtests crctests demod8000tests
+	bash tools/run-tests.sh
 
 cprtests: cpr.o cprtests.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -o $@ $^ -lm
 
 crctests: crc.c crc.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -DCRCDEBUG -o $@ $<
+
+demod8000tests: demod8000tests.o demod_8000.o mode_s.o mode_ac.o crc.o icao_filter.o track.o cpr.o util.o $(COMPAT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -o $@ $^ -lm

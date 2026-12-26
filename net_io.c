@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // net_io.c: network handling.
@@ -1272,11 +1273,18 @@ void writeJsonToFile(const char *file, char * (*generator) (const char *,int*))
 //
 //=========================================================================
 //
-#define MODES_CONTENT_TYPE_HTML "text/html;charset=utf-8"
-#define MODES_CONTENT_TYPE_CSS  "text/css;charset=utf-8"
-#define MODES_CONTENT_TYPE_JSON "application/json;charset=utf-8"
-#define MODES_CONTENT_TYPE_JS   "application/javascript;charset=utf-8"
-#define MODES_CONTENT_TYPE_GIF  "image/gif"
+#define MODES_CONTENT_TYPE_HTML  "text/html;charset=utf-8"
+#define MODES_CONTENT_TYPE_CSS   "text/css;charset=utf-8"
+#define MODES_CONTENT_TYPE_JSON  "application/json;charset=utf-8"
+#define MODES_CONTENT_TYPE_JS    "application/javascript;charset=utf-8"
+#define MODES_CONTENT_TYPE_GIF   "image/gif"
+#define MODES_CONTENT_TYPE_PNG   "image/png"
+#define MODES_CONTENT_TYPE_SVG   "image/svg+xml"
+#define MODES_CONTENT_TYPE_ICO   "image/x-icon"
+#define MODES_CONTENT_TYPE_JPEG  "image/jpeg"
+#define MODES_CONTENT_TYPE_WOFF  "font/woff"
+#define MODES_CONTENT_TYPE_WOFF2 "font/woff2"
+#define MODES_CONTENT_TYPE_TTF   "font/ttf"
 
 static struct {
     char *path;
@@ -1399,26 +1407,57 @@ static int handleHTTPRequest(struct client *c, char *p) {
         if (!realpath(getFile, rp))
             rp[0] = 0;
         if (!realpath(Modes.html_dir, hrp))
-            strcpy(hrp, Modes.html_dir);
+            snprintf(hrp, sizeof(hrp), "%s", Modes.html_dir);
+
+        size_t hrplen = strlen(hrp);
+        while (hrplen > 1 && hrp[hrplen - 1] == '/') {
+            hrp[--hrplen] = '\0';
+        }
 
         clen = -1;
         content = strdup("Server error occured");
-        if (!strncmp(hrp, rp, strlen(hrp))) {
-            if (stat(getFile, &sbuf) != -1 && (fd = open(getFile, O_RDONLY)) != -1) {
-                content = (char *) realloc(content, sbuf.st_size);
-                if (read(fd, content, sbuf.st_size) != -1) {
-                    clen = sbuf.st_size;
-                    statuscode = 200;
-                    statusmsg = "OK";
+        if (rp[0] != '\0' && strncmp(hrp, rp, hrplen) == 0 && (rp[hrplen] == '\0' || rp[hrplen] == '/')) {
+            if (stat(rp, &sbuf) != -1 && S_ISREG(sbuf.st_mode) && (fd = open(rp, O_RDONLY)) != -1) {
+                char *new_content = (char *) realloc(content, (size_t)sbuf.st_size + 1);
+                if (new_content != NULL) {
+                    content = new_content;
+                    if (sbuf.st_size == 0) {
+                        clen = 0;
+                        statuscode = 200;
+                        statusmsg = "OK";
+                    } else {
+                        ssize_t total_read = 0;
+                        while (total_read < sbuf.st_size) {
+                            ssize_t nread = read(fd, content + total_read, (size_t)(sbuf.st_size - total_read));
+                            if (nread <= 0) {
+                                if (nread < 0 && errno == EINTR)
+                                    continue;
+                                break;
+                            }
+                            total_read += nread;
+                        }
+                        if (total_read == sbuf.st_size) {
+                            clen = (int)sbuf.st_size;
+                            statuscode = 200;
+                            statusmsg = "OK";
+                        }
+                    }
                 }
+            } else if (fd == -1) {
+                errno = ENOENT;
             }
         } else {
             errno = ENOENT;
         }
 
         if (clen < 0) {
-            content = realloc(content, 128);
-            clen = snprintf(content, 128, "Error opening HTML file: %s", strerror(errno));
+            char *err_content = realloc(content, 128);
+            if (err_content != NULL) {
+                content = err_content;
+                clen = snprintf(content, 128, "Error opening HTML file: %s", strerror(errno));
+            } else {
+                clen = content ? (int)strlen(content) : 0;
+            }
             statuscode = 404;
             statusmsg = "Not Found";
         }
@@ -1440,6 +1479,20 @@ static int handleHTTPRequest(struct client *c, char *p) {
                 content_type = MODES_CONTENT_TYPE_JS;
             } else if (!strcmp(ext, ".gif")) {
                 content_type = MODES_CONTENT_TYPE_GIF;
+            } else if (!strcmp(ext, ".png")) {
+                content_type = MODES_CONTENT_TYPE_PNG;
+            } else if (!strcmp(ext, ".svg")) {
+                content_type = MODES_CONTENT_TYPE_SVG;
+            } else if (!strcmp(ext, ".ico")) {
+                content_type = MODES_CONTENT_TYPE_ICO;
+            } else if (!strcmp(ext, ".jpg") || !strcmp(ext, ".jpeg")) {
+                content_type = MODES_CONTENT_TYPE_JPEG;
+            } else if (!strcmp(ext, ".woff")) {
+                content_type = MODES_CONTENT_TYPE_WOFF;
+            } else if (!strcmp(ext, ".woff2")) {
+                content_type = MODES_CONTENT_TYPE_WOFF2;
+            } else if (!strcmp(ext, ".ttf")) {
+                content_type = MODES_CONTENT_TYPE_TTF;
             }
         }
 

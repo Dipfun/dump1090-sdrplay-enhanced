@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // interactive.c: aircraft tracking and interactive display
@@ -80,7 +81,7 @@ void interactiveShowData(void) {
     uint64_t now = mstime();
     int count = 0;
     char progress;
-    char spinner[4] = "|/-\\";
+    static const char spinner[5] = "|/-\\";
 
     // Refresh screen every (MODES_INTERACTIVE_REFRESH_TIME) miliseconde
     if (now < next_update)

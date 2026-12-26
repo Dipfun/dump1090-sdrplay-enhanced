@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // dump1090.c: main program & miscellany
@@ -53,9 +54,11 @@
 
 #include <stdarg.h>
 
+#ifdef SDRPLAY
 #define MAX_RSP_DEVS           16
-static int verbose_device_search(char *s);
 sdrplay_api_DeviceT devs[MAX_RSP_DEVS];
+#endif
+static int verbose_device_search(char *s);
 
 //
 // ============================= Utility functions ==========================
@@ -86,57 +89,24 @@ static void log_with_timestamp(const char *format, ...)
 
 static void sigintHandler(int dummy) {
     MODES_NOTUSED(dummy);
-    sdrplay_api_ErrT err;
-    int reint = 0;
-
-    if(slaveAttached == 1) {
-        if (Modes.interactive) {
-            Modes.interactive = 0;
-            reint = 1;
-        }
-        fprintf(stderr, "\nUnable to close this application.\n\nAnother application is currently using the slave tuner.\nPlease close the application that is currently using the slave tuner\nbefore attempting to close this application.\nPress ENTER key to continue\n");
-        getchar();
-        if (reint == 1) {
-            Modes.interactive = 1;
-            reint = 0;
-        }
+#ifdef SDRPLAY
+    if (slaveAttached == 1) {
+        const char msg[] =
+            "\nUnable to close this application: another application is currently using the slave tuner.\n"
+            "Please close the slave application before stopping dump1090.\n";
+        ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        MODES_NOTUSED(r);
         return;
     }
-
+#endif
     signal(SIGINT, SIG_DFL);  // reset signal handler - bit extra safety
     Modes.exit = 1;           // Signal to threads that we are done
-    pthread_cond_signal(&Modes.exit_cond);      // tell reader thread to exit (only needed for sdrplay)
-    log_with_timestamp("Caught SIGINT, shutting down..\n");
-
-    err = sdrplay_api_Uninit(chosenDev->dev);
-    if (err != sdrplay_api_Success) {
-        if (Modes.interactive) {
-            Modes.interactive = 0;
-        }
-        fprintf(stderr, "sdrplay_api_Uninit error: %s\n", sdrplay_api_GetErrorString(err));
-    }
-    err = sdrplay_api_ReleaseDevice(chosenDev);
-    if (err != sdrplay_api_Success) {
-        if (Modes.interactive) {
-            Modes.interactive = 0;
-        }
-        fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
-    }
-    err = sdrplay_api_Close();
-    if (err != sdrplay_api_Success) {
-        if (Modes.interactive) {
-            Modes.interactive = 0;
-        }
-        fprintf(stderr, "sdrplay_api_Close error: %s\n", sdrplay_api_GetErrorString(err));
-    }
 }
 
 static void sigtermHandler(int dummy) {
     MODES_NOTUSED(dummy);
     signal(SIGTERM, SIG_DFL); // reset signal handler - bit extra safety
     Modes.exit = 1;           // Signal to threads that we are done
-    pthread_cond_signal(&Modes.exit_cond);      // tell reader thread to exit (only needed for sdrplay)
-    log_with_timestamp("Caught SIGTERM, shutting down..\n");
 }
 //
 // =============================== Terminal handling ========================
@@ -584,10 +554,20 @@ int modesInitSDRplay(void) {
         fprintf(stdout, "Please select a RSP device from the following list:\n\n");
         for (i = 0; i < ndevs; i++)
         {
-            if(devs[i].hwVer == SDRPLAY_RSP1A_ID)
-                fprintf(stdout, "Device Index %d: RSP1A  - SerialNumber = %s\n", i, devs[i].SerNo);
-            else if(devs[i].hwVer == SDRPLAY_RSPduo_ID)
-                fprintf(stdout, "Device Index %d: RSPduo - SerialNumber = %s\n", i, devs[i].SerNo);
+            if (devs[i].hwVer == SDRPLAY_RSP1A_ID)
+                fprintf(stdout, "Device Index %d: RSP1A   - SerialNumber = %s\n", i, devs[i].SerNo);
+#ifdef SDRPLAY_RSP1B_ID
+            else if (devs[i].hwVer == SDRPLAY_RSP1B_ID)
+                fprintf(stdout, "Device Index %d: RSP1B   - SerialNumber = %s\n", i, devs[i].SerNo);
+#endif
+            else if (devs[i].hwVer == SDRPLAY_RSPduo_ID)
+                fprintf(stdout, "Device Index %d: RSPduo  - SerialNumber = %s\n", i, devs[i].SerNo);
+            else if (devs[i].hwVer == SDRPLAY_RSPdx_ID)
+                fprintf(stdout, "Device Index %d: RSPdx   - SerialNumber = %s\n", i, devs[i].SerNo);
+#ifdef SDRPLAY_RSPdxR2_ID
+            else if (devs[i].hwVer == SDRPLAY_RSPdxR2_ID)
+                fprintf(stdout, "Device Index %d: RSPdxR2 - SerialNumber = %s\n", i, devs[i].SerNo);
+#endif
             else
                 fprintf(stdout, "Device Index %d: RSP%d   - SerialNumber = %s\n", i, devs[i].hwVer, devs[i].SerNo);
         }
@@ -776,24 +756,32 @@ int modesInitSDRplay(void) {
         }
     }
 
-    if(chosenDev->hwVer == SDRPLAY_RSP1A_ID) {
+    if (chosenDev->hwVer == SDRPLAY_RSP1A_ID
+#ifdef SDRPLAY_RSP1B_ID
+        || chosenDev->hwVer == SDRPLAY_RSP1B_ID
+#endif
+    ) {
         chParams->rsp1aTunerParams.biasTEnable = Modes.enable_biasT;
         deviceParams->devParams->rsp1aParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
         deviceParams->devParams->rsp1aParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
     }
-    else if(chosenDev->hwVer == SDRPLAY_RSP2_ID) {
+    else if (chosenDev->hwVer == SDRPLAY_RSP2_ID) {
         chParams->rsp2TunerParams.biasTEnable = Modes.enable_biasT;
         chParams->rsp2TunerParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
         chParams->rsp2TunerParams.amPortSel = sdrplay_api_Rsp2_AMPORT_2;
         chParams->rsp2TunerParams.antennaSel = Modes.antenna_port;
     }
-    else if(chosenDev->hwVer == SDRPLAY_RSPdx_ID) {
+    else if (chosenDev->hwVer == SDRPLAY_RSPdx_ID
+#ifdef SDRPLAY_RSPdxR2_ID
+        || chosenDev->hwVer == SDRPLAY_RSPdxR2_ID
+#endif
+    ) {
         deviceParams->devParams->rspDxParams.biasTEnable = Modes.enable_biasT;
         deviceParams->devParams->rspDxParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
         deviceParams->devParams->rspDxParams.antennaSel = Modes.Dxantenna_port;
         deviceParams->devParams->rspDxParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
     }
-    else if(chosenDev->hwVer == SDRPLAY_RSPduo_ID) {
+    else if (chosenDev->hwVer == SDRPLAY_RSPduo_ID) {
         chParams->rspDuoTunerParams.biasTEnable = Modes.enable_biasT;
         chParams->rspDuoTunerParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
         chParams->rspDuoTunerParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
@@ -1267,8 +1255,6 @@ void sdrplayCallbackB(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
 void *readerThreadEntryPoint(void *arg) {
     MODES_NOTUSED(arg);
 
-    sdrplay_api_ErrT err;
-
     start_cpu_timing(&reader_thread_start); // we accumulate in rtlsdrCallback() or readDataFromFile()
 
     if (Modes.filename == NULL)
@@ -1303,18 +1289,52 @@ void *readerThreadEntryPoint(void *arg) {
 #ifdef SDRPLAY
         else // use_sdrplay
         {
+            sdrplay_api_ErrT err;
             if (modesInitSDRplay() == 0)
             {
-                pthread_cond_wait(&Modes.exit_cond, &Modes.exit_mutex); // wait for an exit signal
-            }
-            else
-            {
-                err = sdrplay_api_ReleaseDevice(chosenDev);
+                while (!Modes.exit)
+                {
+                    usleep(100000);
+                }
+
+                if (chosenDev != NULL)
+                {
+                    err = sdrplay_api_Uninit(chosenDev->dev);
+                    if (err != sdrplay_api_Success) {
+                        if (Modes.interactive) {
+                            Modes.interactive = 0;
+                        }
+                        fprintf(stderr, "sdrplay_api_Uninit error: %s\n", sdrplay_api_GetErrorString(err));
+                    }
+                    err = sdrplay_api_ReleaseDevice(chosenDev);
+                    if (err != sdrplay_api_Success) {
+                        if (Modes.interactive) {
+                            Modes.interactive = 0;
+                        }
+                        fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
+                    }
+                    chosenDev = NULL;
+                }
+                err = sdrplay_api_Close();
                 if (err != sdrplay_api_Success) {
                     if (Modes.interactive) {
                         Modes.interactive = 0;
                     }
-                    fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
+                    fprintf(stderr, "sdrplay_api_Close error: %s\n", sdrplay_api_GetErrorString(err));
+                }
+            }
+            else
+            {
+                if (chosenDev != NULL)
+                {
+                    err = sdrplay_api_ReleaseDevice(chosenDev);
+                    if (err != sdrplay_api_Success) {
+                        if (Modes.interactive) {
+                            Modes.interactive = 0;
+                        }
+                        fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
+                    }
+                    chosenDev = NULL;
                 }
                 err = sdrplay_api_Close();
                 if (err != sdrplay_api_Success) {
@@ -1640,9 +1660,11 @@ int verbose_device_search(char *s)
 int main(int argc, char **argv) {
     int j;
 
+#ifdef SDRPLAY
     cbFns.StreamACbFn = sdrplayCallbackA;
     cbFns.StreamBCbFn = sdrplayCallbackB;
     cbFns.EventCbFn = sdrplayEventCallback;
+#endif
 
     // Set sane defaults
     modesInitConfig();
@@ -1942,7 +1964,6 @@ int main(int argc, char **argv) {
         // SDRplay stream_init creates it's own thread which immediately becomes active, which is why it is left this late to invoke it.
 
         pthread_mutex_lock(&Modes.data_mutex);
-        pthread_mutex_lock(&Modes.exit_mutex);
 
         pthread_create(&Modes.reader_thread, NULL, readerThreadEntryPoint, NULL);
 

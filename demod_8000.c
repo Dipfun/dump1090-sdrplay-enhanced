@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for SDR devices.
 //
 // demod_8000.c: 8MHz Mode S demodulator.
@@ -169,6 +170,7 @@ void demodulate8000(struct mag_buf *mag)
             if (++window == D8M_WIN_LEN)
             {
                 int best_result = -1; int msg_bytes, msg_type, position;
+                int dptr_start, best_start = 0;
                 
                 window = 0; // reset trigger value
 
@@ -185,6 +187,8 @@ void demodulate8000(struct mag_buf *mag)
 
                 for (msg_type = 0; msg_type < 2; msg_type++)
                 {
+                    dptr_start = dptr;
+
                     // decode enough bits to search +- a few bits for message
 					for (i = 0; i < msg_bytes + D8M_SEARCH_BYTES; i++)
                     {
@@ -211,6 +215,7 @@ void demodulate8000(struct mag_buf *mag)
                             memcpy (best_msg, msg, msg_bytes);	//most plausible message so far
                             best_result = message_result;
                             position = dptr - 64 + i * 8;		//position recorded for mlat
+                            best_start = dptr_start + i * D8M_NUM_PHASES; // dbuf index of message bit 0
                         }
 
                         shift_bytes (msg, msg_bytes + D8M_SEARCH_BYTES); // shift by one bit
@@ -236,7 +241,48 @@ void demodulate8000(struct mag_buf *mag)
 
                     message_result = decodeModesMessage(&mm, best_msg);
 
-                    if ((mm.addr) && (message_result >= 0)) useModesMessage(&mm);
+                    if (message_result < 0) {
+                        if (message_result == -1)
+                            Modes.stats_current.demod_rejected_unknown_icao++;
+                        else
+                            Modes.stats_current.demod_rejected_bad++;
+                    } else {
+                        Modes.stats_current.demod_accepted[mm.correctedbits]++;
+                    }
+
+                    if ((mm.addr) && (message_result >= 0)) {
+                        // Per-message signal power measurement (RSSI), matching demod_2400.c.
+                        // At 8 Msps, 1 bit = D8M_NUM_PHASES (8) samples.
+                        // best_start is the dbuf index of bit 0 (note: position == best_start + signal_len + 64
+                        // because dptr advances by (msg_bytes + D8M_SEARCH_BYTES)*64 = signal_len + 128).
+                        int signal_len = mm.msgbits * D8M_NUM_PHASES;
+                        int sample_start = best_start - D8M_LOOK_AHEAD;
+                        int sample_end = sample_start + signal_len;
+                        if (sample_start < 0) sample_start = 0;
+                        if (sample_end > (int)mag->length) sample_end = (int)mag->length;
+
+                        uint64_t scaled_signal_power = 0;
+                        int samples_measured = 0;
+                        for (int k = sample_start; k < sample_end; ++k) {
+                            uint32_t mag_sample = m[k];
+                            scaled_signal_power += (uint64_t)mag_sample * (uint64_t)mag_sample;
+                            samples_measured++;
+                        }
+
+                        if (samples_measured > 0) {
+                            double signal_power = scaled_signal_power / 65535.0 / 65535.0;
+                            mm.signalLevel = signal_power / samples_measured;
+                            Modes.stats_current.signal_power_sum += signal_power;
+                            Modes.stats_current.signal_power_count += samples_measured;
+
+                            if (mm.signalLevel > Modes.stats_current.peak_signal_power)
+                                Modes.stats_current.peak_signal_power = mm.signalLevel;
+                            if (mm.signalLevel > 0.50119)
+                                Modes.stats_current.strong_signal_count++; // signal power above -3dBFS
+                        }
+
+                        useModesMessage(&mm);
+                    }
                 }
 
                 // now backtrack by 56 bits, as we may have missed peaks in this region

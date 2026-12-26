@@ -1,4 +1,23 @@
-# DUMP1090
+# dump1090-sdrplay-enhanced
+
+An independent, unofficial continuation of [SDRplay/dump1090](https://github.com/SDRplay/dump1090), based on upstream commit `db1c518`.
+
+## Initial maintenance update — 2026-12-25
+
+- RSP1B and RSPdx-R2 device handling and modern GCC build fixes.
+- Safer shutdown, optional SDRplay builds, and HTTP server hardening.
+- Web interface and map layer updates.
+- 8 MHz signal-strength/statistics reporting, Python 3 tooling, and automated tests.
+
+Development is AI-assisted (Google Gemini), with maintenance and hardware validation by Dipfun. This update was tested on a Raspberry Pi with an RSP1B; other configurations have not been independently hardware-tested. Experimental decoder changes are not part of this update.
+
+## Credits and license
+
+This project retains the original authors' copyright notices and licensing. Thanks to the original dump1090, mutability, and SDRplay developers, and to [pantgr](https://github.com/pantgr) for the upstream [RSSI proposal](https://github.com/SDRplay/dump1090/pull/15). The original SDRplay issues 16 and 17 also informed this maintenance work.
+
+Modified files are marked with the date of the changes. The project is distributed under the GNU GPL version 2 or later; see [LICENSE](LICENSE), [COPYING](COPYING), and [license.txt](license.txt) for the full terms and retained notices. This project is not affiliated with or endorsed by SDRplay.
+
+## Original documentation
 
 The latest version number of this particular build of `dump1090` is `1.47`
 
@@ -10,8 +29,8 @@ This build also still supports the `RTL-SDR` device and so the `RTL-SDR` library
 
 ## Build from source
 
-    $ git clone https://github.com/SDRplay/dump1090
-    $ cd dump1090
+    $ git clone https://github.com/Dipfun/dump1090-sdrplay-enhanced
+    $ cd dump1090-sdrplay-enhanced
 
 NOTE: BEFORE BUILDING CHECK PATHS IN THE Makefile...
 

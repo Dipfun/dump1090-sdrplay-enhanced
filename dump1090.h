@@ -1,3 +1,4 @@
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // dump1090.h: main program header
@@ -231,7 +232,9 @@ typedef void *HANDLE;
 #include "cpr.h"
 #include "icao_filter.h"
 #include "convert.h"
+#ifdef SDRPLAY
 #include <sdrplay_api.h>
+#endif
 
 //======================== structure declarations =========================
 
@@ -268,7 +271,7 @@ struct {                             // Internal state
     input_format_t  input_format;    // --iformat option
     uint16_t       *maglut;          // I/Q -> Magnitude lookup table
     uint16_t       *log10lut;        // Magnitude -> log10 lookup table
-    int             exit;            // Exit from the main loop when true
+    volatile sig_atomic_t exit;      // Exit from the main loop when true
 
     // Sample conversion
     int            dc_filter;        // should we apply a DC filter?
@@ -402,13 +405,15 @@ struct {                             // Internal state
     struct stats stats_15min;
 } Modes;
 
+#ifdef SDRPLAY
     sdrplay_api_DeviceT *chosenDev;
     sdrplay_api_CallbackFnsT cbFns;
     sdrplay_api_DeviceParamsT *deviceParams;
     sdrplay_api_RxChannelParamsT *chParams;
 
     int masterInitialised, slaveUninitialised;
-    int slaveAttached;
+    volatile sig_atomic_t slaveAttached;
+#endif
 
 // The struct we use to store information about a decoded message.
 struct modesMessage {

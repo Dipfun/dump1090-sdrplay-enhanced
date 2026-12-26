@@ -1,4 +1,5 @@
 // -*- mode: javascript; indent-tabs-mode: nil; c-basic-offset: 8 -*-
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 "use strict";
 
 // Define our global variables
@@ -40,7 +41,92 @@ var FetchPending = null;
 var MessageCountHistory = [];
 var MessageRate = 0;
 
+var FilterText = "";
+var FilterMode = "all";
+var ScaleLineControl = null;
+
 var NBSP='\u00a0';
+
+function applyTheme(theme) {
+        var isLight = (theme === 'light');
+        document.body.classList.toggle('theme-light', isLight);
+        document.body.classList.toggle('theme-dark', !isLight);
+        var btn = document.getElementById('theme_toggle_btn');
+        if (btn) {
+                btn.textContent = isLight ? 'Dark Mode' : 'Light Mode';
+        }
+}
+
+function toggleTheme() {
+        var next = document.body.classList.contains('theme-light') ? 'dark' : 'light';
+        localStorage['Theme'] = next;
+        applyTheme(next);
+}
+
+function updateUnitsButton() {
+        var btn = document.getElementById('units_toggle_btn');
+        if (btn) {
+                btn.textContent = Metric ? 'Units: m/km' : 'Units: ft/kt';
+        }
+}
+
+function toggleUnits() {
+        Metric = !Metric;
+        localStorage['Metric'] = Metric ? 'true' : 'false';
+        updateUnitsButton();
+        if (ScaleLineControl) {
+                ScaleLineControl.setUnits(Metric ? 'metric' : 'nautical');
+        }
+        refreshTableInfo();
+        refreshSelected();
+}
+
+function toggleSidebar() {
+        document.body.classList.toggle('sidebar-collapsed');
+        if (OLMap) {
+                window.setTimeout(function() { OLMap.updateSize(); }, 50);
+        }
+}
+
+function onFilterChange() {
+        var input = document.getElementById('aircraft_search');
+        FilterText = input ? input.value.trim().toLowerCase() : '';
+        refreshTableInfo();
+}
+
+function setFilterMode(mode) {
+        FilterMode = mode || 'all';
+        var pills = document.querySelectorAll('.filter_pill');
+        for (var i = 0; i < pills.length; ++i) {
+                pills[i].classList.toggle('active', pills[i].getAttribute('data-filter') === FilterMode);
+        }
+        refreshTableInfo();
+}
+
+function matchesFilter(plane) {
+        if (FilterMode === 'pos') {
+                if (plane.position === null || plane.seen_pos >= 60)
+                        return false;
+        } else if (FilterMode === 'emergency') {
+                if (!(plane.squawk in SpecialSquawks))
+                        return false;
+        }
+
+        if (FilterText !== '') {
+                var haystack = [
+                        plane.icao || '',
+                        plane.flight || '',
+                        plane.registration || '',
+                        plane.icaotype || '',
+                        plane.squawk || '',
+                        (plane.icaorange && plane.icaorange.country) ? plane.icaorange.country : ''
+                ].join(' ').toLowerCase();
+                if (haystack.indexOf(FilterText) === -1)
+                        return false;
+        }
+
+        return true;
+}
 
 function processReceiverUpdate(data) {
 	// Loop through all the planes in the data packet
@@ -163,6 +249,15 @@ function initialize() {
         document.title = PageName;
         $("#infoblock_name").text(PageName);
 
+        // Restore persisted user preferences
+        if (localStorage['Metric'] === 'true') {
+                Metric = true;
+        } else if (localStorage['Metric'] === 'false') {
+                Metric = false;
+        }
+        updateUnitsButton();
+        applyTheme(localStorage['Theme'] || 'dark');
+
         PlaneRowTemplate = document.getElementById("plane_row_template");
 
         if (!ShowClocks) {
@@ -227,38 +322,43 @@ function initialize() {
 var CurrentHistoryFetch = null;
 var PositionHistoryBuffer = []
 function start_load_history() {
-        if (PositionHistorySize > 0) {
-                $("#loader_progress").attr('max',PositionHistorySize);
-                console.log("Starting to load history (" + PositionHistorySize + " items)");
-                load_history_item(0);
-        } else {
-                end_load_history();
-        }
-}
-
-function load_history_item(i) {
-        if (i >= PositionHistorySize) {
+        if (PositionHistorySize <= 0) {
                 end_load_history();
                 return;
         }
 
-        console.log("Loading history #" + i);
-        $("#loader_progress").attr('value',i);
+        $("#loader_progress").attr('max', PositionHistorySize);
+        var completed = 0;
+        var nextIndex = 0;
+        var maxConcurrency = 6;
 
-        $.ajax({ url: 'data/history_' + i + '.json',
-                 timeout: 5000,
-                 cache: false,
-                 dataType: 'json' })
+        function fetchNext() {
+                if (nextIndex >= PositionHistorySize) {
+                        return;
+                }
+                var idx = nextIndex++;
+                $.ajax({ url: 'data/history_' + idx + '.json',
+                         timeout: 5000,
+                         cache: false,
+                         dataType: 'json' })
+                        .done(function(data) {
+                                PositionHistoryBuffer.push(data);
+                        })
+                        .always(function() {
+                                completed++;
+                                $("#loader_progress").attr('value', completed);
+                                if (completed >= PositionHistorySize) {
+                                        end_load_history();
+                                } else {
+                                        fetchNext();
+                                }
+                        });
+        }
 
-                .done(function(data) {
-                        PositionHistoryBuffer.push(data);
-                        load_history_item(i+1);
-                })
-
-                .fail(function(jqxhr, status, error) {
-                        // No more history
-                        end_load_history();
-                });
+        var initialWorkers = Math.min(maxConcurrency, PositionHistorySize);
+        for (var w = 0; w < initialWorkers; ++w) {
+                fetchNext();
+        }
 }
 
 function end_load_history() {
@@ -447,6 +547,8 @@ function initialize_map() {
                 });
         }
 
+        ScaleLineControl = new ol.control.ScaleLine({units: Metric ? "metric" : "nautical"});
+
         OLMap = new ol.Map({
                 target: 'map_canvas',
                 layers: layers,
@@ -457,7 +559,7 @@ function initialize_map() {
                 controls: [new ol.control.Zoom(),
                            new ol.control.Rotate(),
                            new ol.control.Attribution({collapsed: false}),
-                           new ol.control.ScaleLine({units: Metric ? "metric" : "nautical"}),
+                           ScaleLineControl,
                            new ol.control.LayerSwitcher()
                           ],
                 loadTilesWhileAnimating: true,
@@ -472,7 +574,8 @@ function initialize_map() {
                 if (FollowSelected) {
                         // On manual navigation, disable follow
                         var selected = Planes[SelectedPlane];
-                        if (Math.abs(center[0] - selected.position[0]) > 0.0001 &&
+                        if (selected && selected.position &&
+                            Math.abs(center[0] - selected.position[0]) > 0.0001 &&
                             Math.abs(center[1] - selected.position[1]) > 0.0001) {
                                 FollowSelected = false;
                                 refreshSelected();
@@ -521,8 +624,8 @@ function initialize_map() {
                         var circleStyle = new ol.style.Style({
                                 fill: null,
                                 stroke: new ol.style.Stroke({
-                                        color: '#000000',
-                                        width: 1
+                                        color: 'rgba(56, 189, 248, 0.6)',
+                                        width: 1.25
                                 })
                         });
 
@@ -601,9 +704,9 @@ function reaper() {
                 var plane = PlanesOrdered[i];
                 if (plane.seen > 300) {
 			// Reap it.                                
-                        //console.log("Reaping " + plane.icao);
-                        //console.log("parent " + plane.tr.parentNode);
-                        plane.tr.parentNode.removeChild(plane.tr);
+                        if (plane.tr && plane.tr.parentNode) {
+                                plane.tr.parentNode.removeChild(plane.tr);
+                        }
                         plane.tr = null;
 			delete Planes[plane.icao];
                         plane.destroy();
@@ -658,8 +761,8 @@ function refreshSelected() {
         }
         
         if (!selected) {
-                $('#selected_infoblock').css('display','none');
-                $('#dump1090_infoblock').css('display','block');
+                $('#selected_infoblock').addClass('hidden').css('display','none');
+                $('#dump1090_infoblock').removeClass('hidden').css('display','block');
                 $('#dump1090_version').text(Dump1090Version);
                 $('#dump1090_total_ac').text(TrackedAircraft);
                 $('#dump1090_total_ac_positions').text(TrackedAircraftPositions);
@@ -674,17 +777,19 @@ function refreshSelected() {
                 return;
         }
         
-        $('#dump1090_infoblock').css('display','none');
-        $('#selected_infoblock').css('display','block');
+        $('#dump1090_infoblock').addClass('hidden').css('display','none');
+        $('#selected_infoblock').removeClass('hidden').css('display','block');
 
-        $('#selected_flightaware_link').attr('href','//flightaware.com/live/modes/'+selected.icao+'/redirect');
+        $('#selected_adsbx_link').attr('href','https://globe.adsbexchange.com/?icao='+encodeURIComponent(selected.icao));
+        $('#selected_flightaware_link').attr('href','https://flightaware.com/live/modes/'+encodeURIComponent(selected.icao)+'/redirect');
         
         if (selected.flight !== null && selected.flight !== "") {
+                var cleanFlight = selected.flight.trim();
                 $('#selected_callsign').text(selected.flight);
                 $('#selected_links').css('display','inline');
-                $('#selected_fr24_link').attr('href','http://fr24.com/'+selected.flight);
-                $('#selected_flightstats_link').attr('href','http://www.flightstats.com/go/FlightStatus/flightStatusByFlight.do?flightNumber='+selected.flight);
-    $('#selected_planefinder_link').attr('href','https://planefinder.net/flight/'+selected.flight);
+                $('#selected_fr24_link').attr('href','https://www.flightradar24.com/'+encodeURIComponent(cleanFlight));
+                $('#selected_flightstats_link').attr('href','https://www.flightstats.com/v2/flight-tracker/search?query='+encodeURIComponent(cleanFlight));
+                $('#selected_planefinder_link').attr('href','https://planefinder.net/flight/'+encodeURIComponent(cleanFlight));
         } else {
                 $('#selected_callsign').text('n/a');
                 $('#selected_links').css('display','none');
@@ -758,16 +863,16 @@ function refreshSelected() {
 	}
         
         $('#selected_sitedist').text(format_distance_long(selected.sitedist));
-        $('#selected_rssi').text(selected.rssi.toFixed(1) + ' dBFS');
+        $('#selected_rssi').text(selected.rssi != null ? (selected.rssi.toFixed(1) + ' dBFS') : 'n/a');
 }
 
 // Refreshes the larger table of all the planes
 function refreshTableInfo() {
         var show_squawk_warning = false;
 
-        TrackedAircraft = 0
-        TrackedAircraftPositions = 0
-        TrackedHistorySize = 0
+        TrackedAircraft = 0;
+        TrackedAircraftPositions = 0;
+        TrackedHistorySize = 0;
 
         for (var i = 0; i < PlanesOrdered.length; ++i) {
 		var tableplane = PlanesOrdered[i];
@@ -791,7 +896,11 @@ function refreshTableInfo() {
                         if (tableplane.squawk in SpecialSquawks) {
                                 classes = classes + " " + SpecialSquawks[tableplane.squawk].cssClass;
                                 show_squawk_warning = true;
-			}			                
+			}
+
+                        if (!matchesFilter(tableplane)) {
+                                classes += " hidden";
+                        }
 
                         // ICAO doesn't change
                         tableplane.tr.cells[2].textContent = (tableplane.flight !== null ? tableplane.flight : "");
@@ -806,10 +915,15 @@ function refreshTableInfo() {
 		}
 	}
 
+        var mobileCount = document.getElementById('mobile_ac_count');
+        if (mobileCount) {
+                mobileCount.textContent = TrackedAircraft;
+        }
+
 	if (show_squawk_warning) {
-                $("#SpecialSquawkWarning").css('display','block');
+                $("#SpecialSquawkWarning").removeClass('hidden').css('display','block');
         } else {
-                $("#SpecialSquawkWarning").css('display','none');
+                $("#SpecialSquawkWarning").addClass('hidden').css('display','none');
         }
 
         resortTable();
