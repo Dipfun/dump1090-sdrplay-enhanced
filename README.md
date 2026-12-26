@@ -1,5 +1,7 @@
 # dump1090-sdrplay-enhanced
 
+> **EXPERIMENTAL BRANCH — not a stable release.** This branch contains the proposed 8 MHz preamble detector. Validation is ongoing; use the `master` branch for the stable maintenance version. Avoid forwarding experimental output to external ADS-B feeds or MLAT until message integrity and timing have been independently validated.
+
 An independent, unofficial continuation of [SDRplay/dump1090](https://github.com/SDRplay/dump1090), based on upstream commit `db1c518`.
 
 ## Initial maintenance update — 2026-12-25

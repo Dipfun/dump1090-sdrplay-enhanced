@@ -1,4 +1,5 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
+// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun).
+// Experimental preamble detector; published for review on 2026-12-26. See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for SDR devices.
 //
 // demod8000tests.c: Unit tests for the 8MHz demodulator and RSSI alignment.
@@ -154,6 +155,130 @@ static int run_case(const char *name, const unsigned char *payload, int msg_bits
     return failed;
 }
 
+static void build_crc_msg(unsigned char *out, const unsigned char *payload, int msg_bits) {
+    memset(out, 0, MODES_LONG_MSG_BYTES);
+    int msg_bytes = msg_bits / 8;
+    memcpy(out, payload, (size_t)msg_bytes);
+    uint32_t crc = modesChecksum(out, msg_bits);
+    out[msg_bytes - 3] ^= (unsigned char)((crc >> 16) & 0xff);
+    out[msg_bytes - 2] ^= (unsigned char)((crc >> 8) & 0xff);
+    out[msg_bytes - 1] ^= (unsigned char)(crc & 0xff);
+}
+
+static int run_closely_spaced_case(const unsigned char *df17_payload, const unsigned char *df11_payload) {
+    const int buf_samples = 16384;
+    const int trailing = 1088;
+    reset_demod_state(buf_samples);
+    Modes.trailing_samples = (unsigned)trailing;
+
+    unsigned char msg1[MODES_LONG_MSG_BYTES];
+    unsigned char msg2[MODES_LONG_MSG_BYTES];
+    build_crc_msg(msg1, df17_payload, 112);
+    build_crc_msg(msg2, df11_payload, 56);
+
+    uint16_t *samples = calloc((size_t)(buf_samples + trailing), sizeof(uint16_t));
+    if (!samples) return 1;
+
+    // Place DF17 at 4096 (ends at 4096 + 112*8 = 4992), and DF11 preamble just 16 samples later (msg_start = 5072)
+    encode_modes_8msps(samples, 4096, msg1, 112, 20000, 0);
+    encode_modes_8msps(samples, 5072, msg2, 56, 12000, 0);
+
+    struct mag_buf mag;
+    memset(&mag, 0, sizeof(mag));
+    mag.data = samples;
+    mag.length = (unsigned)buf_samples;
+
+    demodulate8000(&mag);
+
+    int failed = 0;
+    if (Modes.stats_current.demod_accepted[0] != 2) {
+        fprintf(stderr, "FAIL [closely_spaced_two_aircraft]: expected 2 accepted messages, got %u\n",
+                Modes.stats_current.demod_accepted[0]);
+        failed = 1;
+    } else {
+        printf("PASS [closely_spaced_two_aircraft]: decoded 2 back-to-back messages\n");
+    }
+
+    free(samples);
+    return failed;
+}
+
+static int run_weak_noisy_case(const unsigned char *df17_payload) {
+    const int buf_samples = 16384;
+    const int trailing = 1088;
+    reset_demod_state(buf_samples);
+    Modes.trailing_samples = (unsigned)trailing;
+
+    unsigned char msg[MODES_LONG_MSG_BYTES];
+    build_crc_msg(msg, df17_payload, 112);
+
+    uint16_t *samples = calloc((size_t)(buf_samples + trailing), sizeof(uint16_t));
+    if (!samples) return 1;
+
+    // Baseline noise floor around 4000 with deterministic jitter +-300, weak signal +3500 (7500 total)
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < buf_samples + trailing; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        int jitter = (int)(rng % 601u) - 300;
+        samples[i] = (uint16_t)(4000 + jitter);
+    }
+    encode_modes_8msps(samples, 4096, msg, 112, 7500, 4000);
+
+    struct mag_buf mag;
+    memset(&mag, 0, sizeof(mag));
+    mag.data = samples;
+    mag.length = (unsigned)buf_samples;
+
+    demodulate8000(&mag);
+
+    int failed = 0;
+    if (Modes.stats_current.demod_accepted[0] != 1) {
+        fprintf(stderr, "FAIL [weak_signal_noisy_floor]: expected 1 accepted message, got %u\n",
+                Modes.stats_current.demod_accepted[0]);
+        failed = 1;
+    } else {
+        printf("PASS [weak_signal_noisy_floor]: decoded weak signal over 4000-level noise floor\n");
+    }
+
+    free(samples);
+    return failed;
+}
+
+static int run_block_boundary_case(const unsigned char *df17_payload) {
+    const int buf_samples = 16384;
+    const int trailing = 1088;
+    reset_demod_state(buf_samples);
+    Modes.trailing_samples = (unsigned)trailing;
+
+    unsigned char msg[MODES_LONG_MSG_BYTES];
+    build_crc_msg(msg, df17_payload, 112);
+
+    uint16_t *samples = calloc((size_t)(buf_samples + trailing), sizeof(uint16_t));
+    if (!samples) return 1;
+
+    // Preamble starts at buf_samples - 32, so message straddles into trailing_samples
+    encode_modes_8msps(samples, buf_samples - 32 + 64, msg, 112, 20000, 0);
+
+    struct mag_buf mag;
+    memset(&mag, 0, sizeof(mag));
+    mag.data = samples;
+    mag.length = (unsigned)buf_samples;
+
+    demodulate8000(&mag);
+
+    int failed = 0;
+    if (Modes.stats_current.demod_accepted[0] != 1) {
+        fprintf(stderr, "FAIL [block_boundary_straddle]: expected 1 accepted message, got %u\n",
+                Modes.stats_current.demod_accepted[0]);
+        failed = 1;
+    } else {
+        printf("PASS [block_boundary_straddle]: decoded message straddling mag->length\n");
+    }
+
+    free(samples);
+    return failed;
+}
+
 int main(void) {
     int failures = 0;
 
@@ -167,10 +292,18 @@ int main(void) {
         0x5D, 0x48, 0x40, 0xD6, 0x00, 0x00, 0x00
     };
 
+    // Valid DF11 (56-bit All-Call) payload for ICAO 3944EF
+    static const unsigned char df11_payload_2[7] = {
+        0x5D, 0x39, 0x44, 0xEF, 0x00, 0x00, 0x00
+    };
+
     failures += run_case("DF17_112bit_clean", df17_payload, 112, 0x4840D6, 30000, 0);
     failures += run_case("DF11_56bit_clean", df11_payload, 56, 0x4840D6, 25000, 0);
     failures += run_case("DF17_112bit_post_spike_alignment", df17_payload, 112, 0x4840D6, 20000, 1);
     failures += run_case("DF11_56bit_post_spike_alignment", df11_payload, 56, 0x4840D6, 20000, 1);
+    failures += run_closely_spaced_case(df17_payload, df11_payload_2);
+    failures += run_weak_noisy_case(df17_payload);
+    failures += run_block_boundary_case(df17_payload);
 
     free(Modes.d8m_dbuf);
     free(Modes.d8m_match_ar);
