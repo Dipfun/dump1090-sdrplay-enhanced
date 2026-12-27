@@ -11,7 +11,7 @@ An independent, unofficial continuation of [SDRplay/dump1090](https://github.com
 
 For the full description of this and subsequent updates, see [CHANGELOG.md](CHANGELOG.md).
 
-Development is AI-assisted (Google Gemini), with maintenance and hardware validation by Dipfun. This update was tested on a Raspberry Pi with an RSP1B; other configurations have not been independently hardware-tested. Experimental decoder changes are not part of this update.
+Development is AI-assisted, with maintenance and hardware validation by Dipfun. This update was tested on a Raspberry Pi with an RSP1B; other configurations have not been independently hardware-tested. Experimental decoder changes are not part of this update.
 
 ## Credits and license
 
