@@ -72,7 +72,7 @@ Network outputs are available for compatible applications (Beast TCP on port 300
 
 - **Processor:** V2 does more work than the official program: about 55% of one Raspberry Pi 4 core, compared with 30%, during a 20-minute test. The load increases with traffic.
 - **Opening the map remotely:** over a slow connection, opening the map can interrupt reception for about one second. The official program has the same problem.
-- **First installation:** it has been tested on a Raspberry Pi 4 that already had the SDRplay driver, but not yet on a brand-new Raspberry Pi.
+- **First installation:** the complete installation, including the SDRplay driver, has been tested on a Raspberry Pi 4 with a freshly installed system (64-bit Debian 13) and an RSP1B.
 
 ## Update
 
