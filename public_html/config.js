@@ -1,4 +1,4 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
+// Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 // --------------------------------------------------------
 //
 // This file is to configure the configurable settings.

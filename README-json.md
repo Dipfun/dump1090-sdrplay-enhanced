@@ -1,6 +1,8 @@
+<!-- Modifications: 2026-12-31 to 2027-01-02 by Dipfun (see CHANGELOG.md). -->
+
 # JSON output formats
 
-dump1090 generates several json files with informaton about the receiver itself, currently known aircraft,
+dump1090 generates several JSON files with information about the receiver itself, currently known aircraft,
 and general statistics. These are used by the webmap, but could also be used by other things
 e.g. [this collectd plugin](https://github.com/mutability/dump1090-tools/tree/master/collectd) feeds stats
 about dump1090's operation to collectd for later graphing.
@@ -9,7 +11,7 @@ about dump1090's operation to collectd for later graphing.
 
 There are two ways to obtain the json files:
 
- * By HTTP from dump1090's internal webserver, which defaults to running on port 8080. The json is served from the data/ path, e.g. http://somehost:8080/data/aircraft.json
+ * By HTTP from dump1090's internal webserver, which defaults to running on port 8080. The json is served from the data/ path, e.g. http://127.0.0.1:8080/data/aircraft.json
  * As a file in the directory specified by --write-json on dump1090's command line. These can be exposed via a
    separate webserver.
 
@@ -36,14 +38,18 @@ This file contains dump1090's list of recently seen aircraft. The keys are:
 
  * now: the time this file was generated, in seconds since Jan 1 1970 00:00:00 GMT (the Unix epoch).
  * messages: the total number of Mode S messages processed since dump1090 started.
- * aircraft: an array of JSON objects, one per known aircraft. Each aircraft has the following keys. Keys will be omitted if data is not available.
+ * aircraft: an array of JSON objects. Tracks with fewer than two messages and Mode A/C records are omitted. Fields are omitted when data is unavailable.
    * hex: the 24-bit ICAO identifier of the aircraft, as 6 hex digits. The identifier may start with '~', this means that the address is a non-ICAO address (e.g. from TIS-B).
    * squawk: the 4-digit squawk (octal representation)
    * flight: the flight name / callsign
-   * lat, lon: the aircraft position in decimal degrees
+   * lat, lon: the aircraft position in decimal degrees, only when it passes the position reliability checks
    * nucp: the NUCp (navigational uncertainty category) reported for the position
    * seen_pos: how long ago (in seconds before "now") the position was last updated
    * altitude: the aircraft altitude in feet, or "ground" if it is reporting it is on the ground
+   * seen_alt: seconds since the last numeric altitude update
+   * alt_source: source of the numeric altitude (`adsb`, `mode_s_checked`, `mode_s`, `mlat` or `none`)
+   * category: aircraft category as a two-digit hexadecimal string
+   * mlat, tisb: arrays naming fields derived from multilateration or TIS-B, when applicable
    * vert_rate: vertical rate in feet/minute
    * track: true track over ground in degrees (0-359)
    * speed: reported speed in kt. This is usually speed over ground, but might be IAS - you can't tell the difference here, sorry!
@@ -81,15 +87,17 @@ Each period has the following subkeys:
 
  * start: the start time (in seconds-since-1-Jan-1970) of this statistics collection period.
  * end: the end time (in seconds-since-1-Jan-1970) of this statistics collection period.
- * local: statistics about messages received from a local SDR dongle. Not present in --net-only mode. Has subkeys:
-   * blocks_processed: number of sample blocks processed
-   * blocks_dropped: number of sample blocks dropped before processing. A nonzero value means CPU overload.
+ * local: statistics about samples from a receiver or file. Not present in --net-only mode. Has subkeys:
+   * samples_processed: number of samples processed
+   * samples_dropped: number of samples dropped before processing
    * modeac: number of Mode A / C messages decoded
    * modes: number of Mode S preambles received. This is *not* the number of valid messages!
    * bad: number of Mode S preambles that didn't result in a valid message
    * unknown_icao: number of Mode S preambles which looked like they might be valid but we didn't recognize the ICAO address and it was one of the message types where we can't be sure it's valid in this case.
-   * accepted: array. Index N has the number of valid Mode S messages accepted with N-bit errors corrected.
+   * accepted: array of accepted messages by correction count. Index 0 means no correction and index 1 means one corrected bit. For V2 at 8 MHz, index 2 groups messages with two or more corrected bits. Trailing entries may be absent.
+   * v2_corrected: array of messages accepted by the V2 demodulator, by exact number of corrected bits (index 0 to 5). All zeros when V2 is not in use.
    * signal: mean signal power of successfully received messages, in dbFS; always negative.
+   * noise: mean noise power in dBFS, when available
    * peak_signal: peak signal power of a successfully received message, in dbFS; always negative.
    * strong_signals: number of messages received that had a signal power above -3dBFS.
  * remote: statistics about messages received from remote clients. Only present in --net or --net-only mode. Has subkeys:
@@ -98,26 +106,37 @@ Each period has the following subkeys:
    * bad: number of Mode S messages that had bad CRC or were otherwise invalid.
    * unknown_icao: number of Mode S messages which looked like they might be valid but we didn't recognize the ICAO address and it was one of the message types where we can't be sure it's valid in this case.
    * accepted: array. Index N has the number of valid Mode S messages accepted with N-bit errors corrected.
-   * http_requests: number of HTTP requests handled.
+ * http_requests: number of HTTP requests handled, present in --net or --net-only mode.
+ * net_output: messages for network clients, present in --net or --net-only mode. Has subkeys:
+   * send_all: true if --net-send-all is active
+   * sent: array. Index N has the number of messages with N corrected bits passed to the raw, Beast and SBS outputs, whether or not a client is connected
+   * unverifiable: same layout, repaired messages that could not be compared with recent reliable data. Not sent, unless send_all is true
+   * inconsistent: same layout, repaired messages that contradict what is known about the aircraft. Not sent, unless send_all is true
  * cpu: statistics about CPU use. Has subkeys:
    * demod: milliseconds spent doing demodulation and decoding in response to data from a SDR dongle
    * reader: milliseconds spent reading sample data over USB from a SDR dongle
    * background: milliseconds spent doing network I/O, processing received network messages, and periodic tasks.
- * cpr: statistics about Compact Position Report message decoding. Has subkeys:
+ * cpr: statistics about Compact Position Reporting (CPR) message decoding. Has subkeys:
    * surface: total number of surface CPR messages received
    * airborne: total number of airborne CPR messages received
-   * global_ok: global positions successfuly derived
+   * global_ok: global positions successfully derived
    * global_bad: global positions that were rejected because they were inconsistent
-     * global_range: global positions that were rejected because they exceeded the receiver max range
-     * global_speed: global positions that were rejected because they failed the inter-position speed check
+   * global_range: global positions that were rejected because they exceeded the receiver max range
+   * global_speed: global positions that were rejected because they failed the inter-position speed check
    * global_skipped: global position attempts skipped because we did not have the right data (e.g. even/odd messages crossed a zone boundary)
    * local_ok: local (relative) positions successfully found
-     * local_aircraft_relative: local positions found relative to a previous aircraft position
-     * local_receiver_relative: local positions found relative to the receiver position
+   * local_aircraft_relative: local positions found relative to a previous aircraft position
+   * local_receiver_relative: local positions found relative to the receiver position
    * local_skipped: local (relative) positions not used because we did not have the right data
-     * local_range: local positions not used because they exceeded the receiver max range or fell into the ambiguous part of the receiver range
-     * local_speed: local positions not used because they failed the inter-position speed check
+   * local_range: local positions not used because they exceeded the receiver max range or fell into the ambiguous part of the receiver range
+   * local_speed: local positions not used because they failed the inter-position speed check
    * filtered: number of CPR messages ignored because they matched one of the heuristics for faulty transponder output
+   * soft2_rejected: rejected CPR updates from messages with two or more corrected bits
+ * altitude_suppressed: altitude updates suppressed by the tracking logic
+ * altitude_rejected_source: updates rejected due to source priority
+ * altitude_pending: altitude changes held for confirmation
+ * altitude_rejected_jump: rejected altitude jumps
+ * altitude_confirmed: altitude changes confirmed after a pending update
  * tracks: statistics on aircraft tracks. Each track represents a unique aircraft and persists for up to 5 minutes after the last message
    from the aircraft is heard. If messages from the same aircraft are subsequently heard after the 5 minute period, this will be counted
    as a new track.

@@ -2,6 +2,8 @@
 //
 // mode_s.c: Mode S message decoding.
 //
+// Modifications: 2026-12-26 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -438,7 +440,7 @@ static char *ais_charset = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./01
 //   -1: message might be valid, but we couldn't validate the CRC against a known ICAO
 //   -2: bad message or unrepairable CRC error
 
-int decodeModesMessage(struct modesMessage *mm, unsigned char *msg)
+int decodeModesMessageCorrected(struct modesMessage *mm, unsigned char *msg, int correctedbits)
 {
     // Work on our local copy.
     memcpy(mm->msg, msg, MODES_LONG_MSG_BYTES);
@@ -452,7 +454,7 @@ int decodeModesMessage(struct modesMessage *mm, unsigned char *msg)
     mm->msgtype         = msg[0] >> 3; // Downlink Format
     mm->msgbits         = modesMessageLenByType(mm->msgtype);
     mm->crc             = modesChecksum(msg, mm->msgbits);
-    mm->correctedbits   = 0;
+    mm->correctedbits   = correctedbits;
     mm->addr            = 0;
 
     // Do checksum work and set fields that depend on the CRC
@@ -660,12 +662,11 @@ int decodeModesMessage(struct modesMessage *mm, unsigned char *msg)
             mm->bFlags |= MODES_ACFLAGS_AOG;
     }
 
-    if (!mm->correctedbits && (mm->msgtype == 17 || mm->msgtype == 18 || (mm->msgtype == 11 && mm->iid == 0))) {
-        // No CRC errors seen, and either it was an DF17/18 extended squitter
+    if (!mm->correctedbits && (mm->msgtype == 17 || (mm->msgtype == 11 && mm->iid == 0))) {
+        // No CRC errors seen, and either it was a DF17 extended squitter
         // or a DF11 acquisition squitter with II = 0. We probably have the right address.
-
-        // We wait until here to do this as we may have needed to decode an ES to note
-        // the type of address in DF18 messages.
+        // DF18 (non-transponder / TIS-B / ADS-R) does not add to the ICAO filter,
+        // avoiding pollution of Mode S AP validation.
 
         // NB this is the only place that adds addresses!
         icaoFilterAdd(mm->addr);
@@ -673,6 +674,11 @@ int decodeModesMessage(struct modesMessage *mm, unsigned char *msg)
 
     // all done
     return 0;
+}
+
+int decodeModesMessage(struct modesMessage *mm, unsigned char *msg)
+{
+    return decodeModesMessageCorrected(mm, msg, 0);
 }
 
 // Decode BDS2,0 carried in Comm-B or ES
@@ -855,7 +861,7 @@ static void decodeExtendedSquitter(struct modesMessage *mm)
             }
         }
 
-        if (msg[10] != 0) {
+        if ((msg[10] & 0x7f) != 0) { // Sign alone carries no magnitude code
             mm->bFlags |= MODES_ACFLAGS_HAE_DELTA_VALID;
             mm->hae_delta = ((msg[10] & 0x80) ? -25 : 25) * ((msg[10] & 0x7f) - 1);
         }
@@ -1240,6 +1246,24 @@ void displayModesMessage(struct modesMessage *mm) {
     fflush(stdout);
 }
 
+// Index of a message in the statistics kept by corrected bit count.
+static int correctedBitsIndex(const struct modesMessage *mm) {
+    return mm->correctedbits < MODES_V2_MAX_FIX ? mm->correctedbits : MODES_V2_MAX_FIX;
+}
+
+// Send a message to the network clients if the consistency check allows it.
+static void sendToClients(struct modesMessage *mm, struct aircraft *a) {
+    if (!Modes.net_send_all) {
+        if (mm->send_verdict != SEND_OK)
+            return;
+        sendFilterPosition(mm);
+    }
+
+    if (Modes.forward_mlat || !(mm->bFlags & MODES_ACFLAGS_FROM_MLAT))
+        Modes.stats_current.net_sent[correctedBitsIndex(mm)]++;
+    modesQueueOutput(mm, a);
+}
+
 //
 //=========================================================================
 //
@@ -1267,19 +1291,26 @@ void useModesMessage(struct modesMessage *mm) {
     // If in --net-verbatim mode, do this for all messages.
     // Otherwise, apply a sanity-check filter and only
     // forward messages when we have seen two of them.
+    // In both modes, sendToClients() holds back repaired messages that
+    // are not confirmed, unless --net-send-all is given.
 
-    if (Modes.net) {
+    if (Modes.net && a) {
+        if (mm->send_verdict == SEND_UNVERIFIABLE)
+            Modes.stats_current.net_unverifiable[correctedBitsIndex(mm)]++;
+        else if (mm->send_verdict == SEND_INCONSISTENT)
+            Modes.stats_current.net_inconsistent[correctedBitsIndex(mm)]++;
+
         if (Modes.net_verbatim || mm->msgtype == 32) {
             // Unconditionally send
-            modesQueueOutput(mm, a);
+            sendToClients(mm, a);
         } else if (a->messages > 1) {
             // If this is the second message, and we
             // squelched the first message, then re-emit the
             // first message now.
             if (!Modes.net_verbatim && a->messages == 2) {
-                modesQueueOutput(&a->first_message, a);
+                sendToClients(&a->first_message, a);
             }
-            modesQueueOutput(mm, a);
+            sendToClients(mm, a);
         }
     }
 }

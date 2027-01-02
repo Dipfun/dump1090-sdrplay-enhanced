@@ -2,6 +2,8 @@
 //
 // stats.c: statistics helpers.
 //
+// Modifications: 2026-12-27 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -82,12 +84,29 @@ void display_stats(struct stats *st) {
         printf("  %llu samples dropped\n",                          (unsigned long long)st->samples_dropped);
 
         printf("  %u Mode A/C messages received\n",                 st->demod_modeac);
+        if (Modes.stats_8m && Modes.sample_rate == 8000000) {
+            printf("  8MHz df17_clean=%u df17_fix1=%u df17_fix2=%u wide_trials=%u wide_ok=%u wide_conflicts=%u\n",
+                   st->df17_8m[0], st->df17_8m[1], st->df17_8m[2],
+                   st->wide_trials, st->wide_accepted, st->wide_conflicts);
+        }
         printf("  %u Mode-S message preambles received\n",          st->demod_preambles);
         printf("    %u with bad message format or invalid CRC\n",   st->demod_rejected_bad);
         printf("    %u with unrecognized ICAO address\n",           st->demod_rejected_unknown_icao);
         printf("    %u accepted with correct CRC\n",                st->demod_accepted[0]);
-        for (j = 1; j <= Modes.nfix_crc; ++j)
+        int max_fix_bits = Modes.nfix_crc;
+        if ((Modes.nfix_crc >= 1 && Modes.fix_soft2) || st->demod_accepted[2] > 0) {
+            if (max_fix_bits < 2)
+                max_fix_bits = 2;
+        }
+        if (max_fix_bits > MODES_MAX_BITERRORS)
+            max_fix_bits = MODES_MAX_BITERRORS;
+        for (j = 1; j <= max_fix_bits; ++j)
             printf("    %u accepted with %d-bit error repaired\n", st->demod_accepted[j], j);
+
+        for (j = 2; j <= MODES_V2_MAX_FIX; ++j) {
+            if (st->v2_corrected[j] > 0)
+                printf("      %u V2 messages with exactly %d bits corrected\n", st->v2_corrected[j], j);
+        }
 
         if (st->noise_power_sum > 0 && st->noise_power_count > 0) {
             printf("  %.1f dBFS noise floor\n",
@@ -150,13 +169,34 @@ void display_stats(struct stats *st) {
            st->cpr_local_range_checks,
            st->cpr_local_speed_checks,
            st->cpr_filtered);
+    if (st->cpr_soft2_rejected > 0)
+        printf("%u CPR positions from 2-bit or more soft-decision messages rejected\n",
+               st->cpr_soft2_rejected);
 
-    printf("%u non-ES altitude messages from ES-equipped aircraft ignored\n", st->suppressed_altitude_messages);
+    printf("%u altitude messages suppressed (source=%u, pending=%u, jump_rejected=%u, confirmed=%u)\n",
+           st->suppressed_altitude_messages,
+           st->altitude_rejected_source,
+           st->altitude_pending,
+           st->altitude_rejected_jump,
+           st->altitude_confirmed);
     printf("%u unique aircraft tracks\n", st->unique_aircraft);
     printf("%u aircraft tracks where only one message was seen\n", st->single_message_aircraft);
 
-    if (Modes.net)
+    if (Modes.net) {
+        uint32_t sent = 0, unverifiable = 0, inconsistent = 0;
+        for (j = 0; j <= MODES_V2_MAX_FIX; ++j) {
+            sent += st->net_sent[j];
+            unverifiable += st->net_unverifiable[j];
+            inconsistent += st->net_inconsistent[j];
+        }
+        printf("%u messages sent to network clients, %u of them repaired\n"
+               "  %u repaired messages that could not be verified (%s)\n"
+               "  %u repaired messages that contradict the aircraft (%s)\n",
+               sent, sent - st->net_sent[0],
+               unverifiable, Modes.net_send_all ? "sent" : "not sent",
+               inconsistent, Modes.net_send_all ? "sent" : "not sent");
         printf("%d HTTP requests\n", st->http_requests);
+    }
 
     {
         uint64_t demod_cpu_millis = (uint64_t)st->demod_cpu.tv_sec*1000UL + st->demod_cpu.tv_nsec/1000000UL;
@@ -265,9 +305,17 @@ void add_stats(const struct stats *st1, const struct stats *st2, struct stats *t
 
     target->end = st1->end > st2->end ? st1->end : st2->end;
     
+    for (int i = 0; i < 3; i++)
+        target->df17_8m[i] = st1->df17_8m[i] + st2->df17_8m[i];
+    target->wide_trials = st1->wide_trials + st2->wide_trials;
+    target->wide_accepted = st1->wide_accepted + st2->wide_accepted;
+    target->wide_conflicts = st1->wide_conflicts + st2->wide_conflicts;
     target->demod_preambles = st1->demod_preambles + st2->demod_preambles;
     target->demod_rejected_bad = st1->demod_rejected_bad + st2->demod_rejected_bad;
     target->demod_rejected_unknown_icao = st1->demod_rejected_unknown_icao + st2->demod_rejected_unknown_icao;
+    for (i = 0; i <= MODES_V2_MAX_FIX; ++i)
+        target->v2_corrected[i] = st1->v2_corrected[i] + st2->v2_corrected[i];
+
     for (i = 0; i < MODES_MAX_BITERRORS+1; ++i)
         target->demod_accepted[i]  = st1->demod_accepted[i] + st2->demod_accepted[i];
     target->demod_modeac = st1->demod_modeac + st2->demod_modeac;
@@ -309,6 +357,11 @@ void add_stats(const struct stats *st1, const struct stats *st2, struct stats *t
 
     // network:
     target->http_requests = st1->http_requests + st2->http_requests;
+    for (i = 0; i <= MODES_V2_MAX_FIX; ++i) {
+        target->net_sent[i] = st1->net_sent[i] + st2->net_sent[i];
+        target->net_unverifiable[i] = st1->net_unverifiable[i] + st2->net_unverifiable[i];
+        target->net_inconsistent[i] = st1->net_inconsistent[i] + st2->net_inconsistent[i];
+    }
 
     // CPR decoding:
     target->cpr_surface = st1->cpr_surface + st2->cpr_surface;
@@ -325,8 +378,13 @@ void add_stats(const struct stats *st1, const struct stats *st2, struct stats *t
     target->cpr_local_range_checks = st1->cpr_local_range_checks + st2->cpr_local_range_checks;
     target->cpr_local_speed_checks = st1->cpr_local_speed_checks + st2->cpr_local_speed_checks;
     target->cpr_filtered = st1->cpr_filtered + st2->cpr_filtered;
+    target->cpr_soft2_rejected = st1->cpr_soft2_rejected + st2->cpr_soft2_rejected;
 
     target->suppressed_altitude_messages = st1->suppressed_altitude_messages + st2->suppressed_altitude_messages;
+    target->altitude_rejected_source = st1->altitude_rejected_source + st2->altitude_rejected_source;
+    target->altitude_pending = st1->altitude_pending + st2->altitude_pending;
+    target->altitude_rejected_jump = st1->altitude_rejected_jump + st2->altitude_rejected_jump;
+    target->altitude_confirmed = st1->altitude_confirmed + st2->altitude_confirmed;
 
     // aircraft
     target->unique_aircraft = st1->unique_aircraft + st2->unique_aircraft;

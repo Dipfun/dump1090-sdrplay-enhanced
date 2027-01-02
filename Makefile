@@ -1,11 +1,11 @@
-# Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
+# Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 #
 # When building a package or installing otherwise in the system, make
 # sure that the variable PREFIX is defined, e.g. make PREFIX=/usr/local
 #
 PROGNAME=dump1090
 SDRPLAY?=1
-DUMP1090_VERSION="dump1090_mutability_sdrplay"
+DUMP1090_VERSION?=V2.1
 
 # Path to rtlsdr library (set PKG_CONFIG_PATH in environment if librtlsdr.pc is in a custom location)
 LIBS_RTL=`pkg-config --libs librtlsdr`
@@ -38,6 +38,16 @@ LIBS=$(SDRPLAY_LIBS) $(LIBS_RTL) -lpthread -lm -lrtlsdr
 CC=gcc
 
 UNAME := $(shell uname)
+UNAME_M := $(shell uname -m)
+
+# Portable V2 DSP flags: -O3 -ffast-math enables NEON auto-vectorization on ARM64
+# (Raspberry Pi 4) and AVX2 on capable x86_64 hosts; override via V2_SIMD_FLAGS=.
+V2_CFLAGS ?= -O3 -ffast-math
+ifeq ($(UNAME_M), x86_64)
+ifneq ($(shell grep -qw avx2 /proc/cpuinfo 2>/dev/null && echo 1),)
+V2_SIMD_FLAGS ?= -mavx2
+endif
+endif
 
 ifeq ($(UNAME), Linux)
 LIBS+=-lrt
@@ -66,20 +76,22 @@ all: dump1090 view1090
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -c $< -o $@
 
 dump1090.o: CFLAGS += `pkg-config --cflags librtlsdr`
+demod_v2.o: CFLAGS += $(V2_CFLAGS) $(V2_SIMD_FLAGS)
 
-dump1090: dump1090.o anet.o interactive.o mode_ac.o mode_s.o net_io.o crc.o demod_2000.o demod_2400.o demod_8000.o stats.o cpr.o icao_filter.o track.o util.o convert.o $(COMPAT)
+DUMP1090_COMMON_OBJS = anet.o interactive.o mode_ac.o mode_s.o net_io.o crc.o demod_2000.o demod_2400.o demod_8000.o demod_v2.o stats.o cpr.o icao_filter.o track.o send_filter.o util.o convert.o $(COMPAT)
+dump1090: dump1090.o $(DUMP1090_COMMON_OBJS)
 	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS) 
 
-view1090: view1090.o anet.o interactive.o mode_ac.o mode_s.o net_io.o crc.o stats.o cpr.o icao_filter.o track.o util.o $(COMPAT)
+view1090: view1090.o anet.o interactive.o mode_ac.o mode_s.o net_io.o crc.o stats.o cpr.o icao_filter.o track.o send_filter.o util.o $(COMPAT)
 	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
 
-faup1090: faup1090.o anet.o mode_ac.o mode_s.o net_io.o crc.o stats.o cpr.o icao_filter.o track.o util.o $(COMPAT)
+faup1090: faup1090.o anet.o mode_ac.o mode_s.o net_io.o crc.o stats.o cpr.o icao_filter.o track.o send_filter.o util.o $(COMPAT)
 	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
 
 clean:
-	rm -f *.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o dump1090 view1090 faup1090 cprtests crctests demod8000tests
+	rm -f *.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o dump1090 view1090 faup1090 callback_overlap_test input_failure_test cprtests crctests demod8000tests sdrplaytests statsjsontests tracktests altitudetests demodv2tests sendfiltertests
 
-test: dump1090 cprtests crctests demod8000tests
+test: dump1090 callback_overlap_test input_failure_test cprtests crctests demod8000tests sdrplaytests statsjsontests tracktests altitudetests demodv2tests sendfiltertests
 	bash tools/run-tests.sh
 
 cprtests: cpr.o cprtests.o
@@ -88,5 +100,39 @@ cprtests: cpr.o cprtests.o
 crctests: crc.c crc.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -DCRCDEBUG -o $@ $<
 
-demod8000tests: demod8000tests.o demod_8000.o mode_s.o mode_ac.o crc.o icao_filter.o track.o cpr.o util.o $(COMPAT)
+demod8000tests: demod8000tests.o demod_8000.o mode_s.o mode_ac.o crc.o icao_filter.o track.o send_filter.o cpr.o util.o convert.o $(COMPAT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -o $@ $^ -lm
+
+sdrplaytests: sdrplaytests.c sdrplay_config.h sdrplay_autogain.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -o $@ sdrplaytests.c -lpthread
+
+statsjsontests: statsjsontests.o net_io.o anet.o mode_ac.o mode_s.o crc.o demod_8000.o stats.o cpr.o icao_filter.o track.o send_filter.o util.o convert.o $(COMPAT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -o $@ $^ -lpthread -lm -lrt
+
+altitudetests: altitudetests.o $(DUMP1090_COMMON_OBJS)
+	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
+
+demodv2tests.o: demod_v2.c
+demodv2tests: demodv2tests.o $(filter-out demod_v2.o,$(DUMP1090_COMMON_OBJS))
+	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
+
+tracktests: tracktests.c track.c send_filter.c icao_filter.c mode_s.c mode_ac.c crc.c cpr.c $(COMPAT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(EXTRACFLAGS) -DTRACK_TESTING -o $@ $^ -lm -lrt
+
+sendfiltertests: sendfiltertests.o send_filter.o track.o icao_filter.o mode_s.o mode_ac.o crc.o cpr.o util.o $(COMPAT)
+	$(CC) -o $@ $^ -lm -lrt
+
+.PHONY: test-overlap
+test-overlap: dump1090 callback_overlap_test
+	./callback_overlap_test
+	python3 tools/test-sc16-overlap.py --strict ./dump1090
+	python3 tools/test-sc16-overlap.py --strict --demod v1 ./dump1090
+	python3 tools/test-sc16-overlap.py --strict --demod v1 --weak-detect p5_iq_hybrid ./dump1090
+
+input_failure_test: input_failure_test.o $(DUMP1090_COMMON_OBJS)
+	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)
+
+input_failure_test.o callback_overlap_test.o: dump1090.c
+input_failure_test.o callback_overlap_test.o: CFLAGS += $(shell pkg-config --cflags librtlsdr)
+callback_overlap_test: callback_overlap_test.o $(DUMP1090_COMMON_OBJS)
+	$(CC) -o $@ $^ $(LIBS) $(LDFLAGS)

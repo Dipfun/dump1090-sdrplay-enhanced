@@ -2,6 +2,8 @@
 //
 // convert.c: support for various IQ -> magnitude conversions
 //
+// Modifications: 2026-12-27 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -24,6 +26,13 @@ struct converter_state {
     float dc_b;
     float z1_I;
     float z1_Q;
+    int32_t idc_i;      // Q12 fixed-point DC estimate for I
+    int32_t idc_q;      // Q12 fixed-point DC estimate for Q
+    int32_t prev1_i;    // n-1 DC-removed I sample
+    int32_t prev1_q;    // n-1 DC-removed Q sample
+    int32_t prev2_i;    // n-2 DC-removed I sample
+    int32_t prev2_q;    // n-2 DC-removed Q sample
+    int     iq_init;    // 0 until first sample initializes DC tracker
 };
 
 static void convert_uc8_nodc_nopower(void *iq_data,
@@ -256,7 +265,6 @@ static void convert_sc16q11_generic(void *iq_data,
 #define T1 106
 #define T2 618
 
-#define QUADRANT_METHOD
 
 static void convert_sc16_nodc_nopower (void *iq_data,
                                  uint16_t *mag_data,
@@ -267,7 +275,8 @@ static void convert_sc16_nodc_nopower (void *iq_data,
     uint16_t *in = iq_data;
 
     unsigned i;
-    uint32_t I, Q, mag, thresh;
+    uint32_t I, Q, mag;
+    double power_sum = 0.0;
 
     MODES_NOTUSED(state);
 
@@ -276,48 +285,152 @@ static void convert_sc16_nodc_nopower (void *iq_data,
         I = abs ((int16_t) le16toh(*in++));
         Q = abs ((int16_t) le16toh(*in++));
 
-#ifdef  QUADRANT_METHOD
+        // Keep both original, asymmetric floor thresholds (even at I == Q).
+        // Select the coefficient pair with unsigned masks, then multiply once.
+        // Worst case: (C2 + C3) * 32768 < 2^32, including INT16_MIN.
+        uint32_t swap = 0u - (I < Q);
+        uint32_t hi = (I & ~swap) | (Q & swap);
+        uint32_t lo = (Q & ~swap) | (I & swap);
+        uint32_t threshold = (((T1 & swap) | (T2 & ~swap)) * Q) >> 8;
+        uint32_t outer = swap ^ (0u - (I >= threshold));
+        uint32_t a = (C4 & outer) | (C3 & ~outer);
+        uint32_t b = (C1 & outer) | (C2 & ~outer);
+        mag = (a * hi + b * lo) >> 16;
 
-/*      about 1% error  */
-        if (I < Q)
-	{
-	    thresh = (T1 * Q) >> 8;
-	    if (I < thresh)
-	    	mag = (C1 * I + C4 * Q) >> 16;
-	    else
-		mag = (C2 * I + C3 * Q) >> 16;
-	}
-	else
-	{
-	    thresh = (T2 * Q) >> 8;
-	    if (I < thresh)
-		mag = (C3 * I + C2 * Q) >> 16;
-	    else
-		mag = (C4 * I + C1 * Q) >> 16;
-	}
+        // Scale from [0..32768] up to full [0..65535] range to match float converters (fixes -6 dB RSSI bias).
+        mag <<= 1;
+        if (mag > 65535)
+            mag = 65535;
 
-#else
-        MODES_NOTUSED(thresh);
-    		
-/*      about 6% error  */
-        if (I < Q)
-	{
-            mag = (26214 * I) >> 16;
-            mag += Q;
-	}
-	else
-	{
-            mag = (26214 * Q) >> 16;
-            mag += I;
-	}
-
-#endif
+        if (out_power)
+            power_sum += (double)mag * (double)mag;
 
         *mag_data++ = (uint16_t) mag;
     }
 
     if (out_power)
-        *out_power = 0.0;
+        *out_power = power_sum / (65535.0 * 65535.0);
+}
+
+/*
+ * Native 8 MHz SC16 symmetric 3-tap [1,2,1]/4 coherent I/Q pre-filter + integer DC blocker
+ * (Prototype P5_iq_hybrid).
+ *  - Q15 1-pole integer DC tracker (fc ~ 39 Hz at 8 Msps, 1024-sample warmup) eliminates
+ *    complex DC bias BEFORE the non-linear magnitude detector (zero burst droop on 120 us frames).
+ *  - Symmetric linear-phase 3-tap [1,2,1]/4 filter (zero fractional phase shift,
+ *    pure shifts/adds, no multiplies) delivers ~2.3 dB noise reduction on RSP1B
+ *    5 MHz IF noise while preserving 0.5 us pulse symmetry (-0.34 dB @ +/-0.5 MHz,
+ *    -1.37 dB @ +/-1.0 MHz).
+ */
+// Permit a vector loop with a scalar tail at -O2 on GCC.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+__attribute__((optimize("vect-cost-model=dynamic")))
+#endif
+static void convert_sc16_iq_bandmatch(void *iq_data,
+                                      uint16_t *mag_data,
+                                      unsigned nsamples,
+                                      struct converter_state *state,
+                                      double *out_power)
+{
+    uint16_t *in = iq_data;
+    unsigned i;
+    double power_sum = 0.0;
+
+    if (!state->iq_init && nsamples > 0) {
+        unsigned init_n = nsamples < 1024u ? nsamples : 1024u;
+        int64_t sum_i = 0, sum_q = 0;
+        for (unsigned k = 0; k < init_n; ++k) {
+            sum_i += (int16_t)le16toh(in[2 * k]);
+            sum_q += (int16_t)le16toh(in[2 * k + 1]);
+        }
+        int32_t mean_i = (int32_t)(sum_i / (int64_t)init_n);
+        int32_t mean_q = (int32_t)(sum_q / (int64_t)init_n);
+        state->idc_i = mean_i * 32768;
+        state->idc_q = mean_q * 32768;
+        int32_t c0_i = (int32_t)(int16_t)le16toh(in[0]) - mean_i;
+        int32_t c0_q = (int32_t)(int16_t)le16toh(in[1]) - mean_q;
+        state->prev1_i = c0_i;
+        state->prev2_i = c0_i;
+        state->prev1_q = c0_q;
+        state->prev2_q = c0_q;
+        state->iq_init = 1;
+    }
+
+    int32_t idc_i = state->idc_i;
+    int32_t idc_q = state->idc_q;
+    int32_t prev1_i = state->prev1_i;
+    int32_t prev2_i = state->prev2_i;
+    int32_t prev1_q = state->prev1_q;
+    int32_t prev2_q = state->prev2_q;
+
+    // Keep the DC recurrence sequential. Batch independent magnitudes
+    // in a small stack buffer so the compiler can vectorize them.
+    enum { BATCH = 64 };
+    int32_t filtered_i[BATCH], filtered_q[BATCH];
+    while (nsamples) {
+        unsigned n = nsamples < BATCH ? nsamples : BATCH;
+        for (i = 0; i < n; ++i) {
+            int32_t s_i = (int16_t)le16toh(*in++);
+            int32_t s_q = (int16_t)le16toh(*in++);
+
+            int32_t dc_i = idc_i >> 15;
+            int32_t dc_q = idc_q >> 15;
+            idc_i += s_i - dc_i;
+            idc_q += s_q - dc_q;
+
+            int32_t ci = s_i - dc_i;
+            int32_t cq = s_q - dc_q;
+
+            int32_t fi = (prev2_i + 2 * prev1_i + ci + 2) >> 2;
+            int32_t fq = (prev2_q + 2 * prev1_q + cq + 2) >> 2;
+            prev2_i = prev1_i;
+            prev1_i = ci;
+            prev2_q = prev1_q;
+            prev1_q = cq;
+
+            filtered_i[i] = fi;
+            filtered_q[i] = fq;
+        }
+
+        for (i = 0; i < n; ++i) {
+            int32_t fi = filtered_i[i], fq = filtered_q[i];
+            uint32_t I = (uint32_t)(fi < 0 ? -fi : fi);
+            uint32_t Q = (uint32_t)(fq < 0 ? -fq : fq);
+            if (I > 32768u) I = 32768u;
+            if (Q > 32768u) Q = 32768u;
+
+            uint32_t swap = 0u - (I < Q);
+            uint32_t hi = (I & ~swap) | (Q & swap);
+            uint32_t lo = (Q & ~swap) | (I & swap);
+            uint32_t threshold = (((T1 & swap) | (T2 & ~swap)) * Q) >> 8;
+            uint32_t outer = swap ^ (0u - (I >= threshold));
+            uint32_t a = (C4 & outer) | (C3 & ~outer);
+            uint32_t b = (C1 & outer) | (C2 & ~outer);
+            uint32_t mag = (a * hi + b * lo) >> 16;
+
+            mag <<= 1;
+            if (mag > 65535u)
+                mag = 65535u;
+
+            mag_data[i] = (uint16_t)mag;
+        }
+        if (out_power) {
+            for (i = 0; i < n; ++i)
+                power_sum += (double)mag_data[i] * (double)mag_data[i];
+        }
+        mag_data += n;
+        nsamples -= n;
+    }
+
+    state->idc_i = idc_i;
+    state->idc_q = idc_q;
+    state->prev1_i = prev1_i;
+    state->prev2_i = prev2_i;
+    state->prev1_q = prev1_q;
+    state->prev2_q = prev2_q;
+
+    if (out_power)
+        *out_power = power_sum / (65535.0 * 65535.0);
 }
 
 
@@ -332,7 +445,7 @@ static struct {
     { INPUT_UC8,     0, 0, convert_uc8_nodc_nopower, "UC8, integer/table path" },
     { INPUT_UC8,     0, 1, convert_uc8_nodc_power,   "UC8, integer/table path, with power measurement" },
     { INPUT_UC8,     1, 1, convert_uc8_generic,      "UC8, float path" },
-    { INPUT_SC16,    0, 0, convert_sc16_nodc_nopower,"SC16, integer path" },
+    { INPUT_SC16,    0, 1, convert_sc16_nodc_nopower,"SC16, integer path" },
     { INPUT_SC16,    1, 1, convert_sc16_generic,     "SC16, float path" },
     { INPUT_SC16Q11, 1, 1, convert_sc16q11_generic,  "SC16Q11, float path" },
     { 0, 0, 0, NULL, NULL }
@@ -345,26 +458,33 @@ iq_convert_fn init_converter(input_format_t format,
                              struct converter_state **out_state)
 {
     int i;
+    int use_iq_bandmatch = (format == INPUT_SC16 && sample_rate >= 7000000.0 &&
+                            !filter_dc && Modes.weak_detect == 1);
+    Modes.iq_bandmatch_active = use_iq_bandmatch;
 
-    for (i = 0; converters_table[i].fn; ++i) {
-        if (converters_table[i].format != format)
-            continue;
-        if (filter_dc && !converters_table[i].can_filter_dc)
-            continue;
-        if (compute_power && !converters_table[i].can_compute_power)
-            continue;
-        break;
+    if (!use_iq_bandmatch) {
+        for (i = 0; converters_table[i].fn; ++i) {
+            if (converters_table[i].format != format)
+                continue;
+            if (filter_dc && !converters_table[i].can_filter_dc)
+                continue;
+            if (compute_power && !converters_table[i].can_compute_power)
+                continue;
+            break;
+        }
+
+        if (!converters_table[i].fn) {
+            fprintf(stderr, "no suitable converter for format=%d power=%d dc=%d\n",
+                    format, compute_power, filter_dc);
+            return NULL;
+        }
+        fprintf(stderr, "Using sample converter: %s\n", converters_table[i].description);
+    } else {
+        i = 0;
+        fprintf(stderr, "Using sample converter: SC16, 8MHz coherent [1,2,1]/4 I/Q + Q15 int DC path\n");
     }
 
-    if (!converters_table[i].fn) {
-        fprintf(stderr, "no suitable converter for format=%d power=%d dc=%d\n",
-                format, compute_power, filter_dc);
-        return NULL;
-    }
-
-    fprintf(stderr, "Using sample converter: %s\n", converters_table[i].description);
-
-    *out_state = malloc(sizeof(struct converter_state));
+    *out_state = calloc(1, sizeof(struct converter_state));
     if (! *out_state) {
         fprintf(stderr, "can't allocate converter state\n");
         return NULL;
@@ -383,7 +503,26 @@ iq_convert_fn init_converter(input_format_t format,
         (*out_state)->dc_a = 0.0;
     }
 
-    return converters_table[i].fn;
+    return use_iq_bandmatch ? convert_sc16_iq_bandmatch : converters_table[i].fn;
+}
+
+// At EOF drain the one-sample FIR delay with zero input relative to DC.
+// This output represents the last received sample and adds no input power.
+uint16_t flush_iq_bandmatch(struct converter_state *state)
+{
+    uint16_t in[2] = { htole16((uint16_t)(state->idc_i >> 15)),
+                       htole16((uint16_t)(state->idc_q >> 15)) };
+    uint16_t mag;
+    convert_sc16_iq_bandmatch(in, &mag, 1, state, NULL);
+    return mag;
+}
+
+// Forget sample history after a gap. Keep the configured filter coefficients.
+void reset_converter(struct converter_state *state)
+{
+    state->z1_I = state->z1_Q = 0;
+    // The first non-empty P5 block reinitializes both DC and FIR delays.
+    state->iq_init = 0;
 }
 
 void cleanup_converter(struct converter_state *state)

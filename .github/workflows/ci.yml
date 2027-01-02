@@ -1,9 +1,8 @@
-# Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, v2, 'V2.*']
   pull_request:
 
 jobs:
@@ -17,7 +16,13 @@ jobs:
       - name: Install system build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y librtlsdr-dev libusb-1.0-0-dev pkg-config
+          sudo apt-get install -y librtlsdr-dev libusb-1.0-0-dev pkg-config shellcheck python3-numpy valgrind
+
+      - name: Lint installation scripts
+        run: |
+          bash -n install.sh uninstall.sh tools/test-install.sh
+          shellcheck install.sh uninstall.sh tools/test-install.sh
+          bash tools/test-install.sh
 
       - name: Build and test (RTL-SDR only, SDRPLAY=0)
         run: |

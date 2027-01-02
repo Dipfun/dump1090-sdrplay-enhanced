@@ -1,0 +1,9 @@
+This directory contains local copies of OpenLayers 3.17.1 and the
+OpenLayers 3 Layer Switcher control.
+
+OpenLayers 3.17.1 is distributed under the BSD 2-Clause licence; see
+../../LICENSES/BSD-2-Clause-OpenLayers.txt.
+
+The Layer Switcher control (ol3-layerswitcher) is by Matt Walker and is
+distributed under the MIT licence; see
+../../LICENSES/MIT-ol3-layerswitcher.txt.

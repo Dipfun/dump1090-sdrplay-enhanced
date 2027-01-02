@@ -2,6 +2,8 @@
 //
 // crc.h: Mode S checksum prototypes.
 //
+// Modifications: 2026-12-26 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -31,9 +33,14 @@ struct errorinfo {
     int8_t   bit[MODES_MAX_BITERRORS]; // bit positions to fix (-1 = no bit)
 };
 
-void modesChecksumInit(int fixBits);
+int modesChecksumInit(int fixBits);
+void modesChecksumCleanup(void);
 uint32_t modesChecksum(uint8_t *msg, int bitlen);
 struct errorinfo *modesChecksumDiagnose(uint32_t syndrome, int bitlen);
 void modesChecksumFix(uint8_t *msg, struct errorinfo *info);
+int modesChecksumSoftDiagnose2(uint32_t syndrome, int bitlen, const int *weak_bits, int nweak, struct errorinfo *ei_out);
+int modesChecksumLookup1_112(uint32_t syndrome);
+int modesChecksumLookup2_112(uint32_t syndrome, int *b0_out, int *b1_out);
+uint32_t modesBitSyndrome(int bit);
 
 #endif

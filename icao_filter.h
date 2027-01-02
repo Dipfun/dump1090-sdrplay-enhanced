@@ -2,6 +2,8 @@
 //
 // icao_filter.c: prototypes for ICAO address hashtable
 //
+// Modifications: 2026-12-27 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -37,5 +39,12 @@ uint32_t icaoFilterTestFuzzy(uint32_t partial);
 // Call this periodically to allow the filter to expire
 // old entries.
 void icaoFilterExpire();
+
+// Free dynamically allocated filter tables.
+void icaoFilterDestroy(void);
+
+// Query current table sizes and entry counts for diagnostics and tests.
+void icaoFilterGetStats(uint32_t *active_size, uint32_t *active_count,
+                        uint32_t *inactive_size, uint32_t *inactive_count);
 
 #endif

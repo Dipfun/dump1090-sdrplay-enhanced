@@ -1,3 +1,4 @@
+// Modifications: 2026-12-29 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 "use strict";
 
 function PlaneObject(icao) {
@@ -348,6 +349,8 @@ PlaneObject.prototype.updateData = function(receiver_timestamp, data) {
         
         if (typeof data.altitude !== "undefined")
 		this.altitude	= data.altitude;
+        else if (this.altitude === "ground")
+                this.altitude = null; // Ground is explicit in every aircraft.json snapshot.
         if (typeof data.vert_rate !== "undefined")
 		this.vert_rate	= data.vert_rate;
         if (typeof data.speed !== "undefined")

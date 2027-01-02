@@ -1,7 +1,8 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // interactive.c: aircraft tracking and interactive display
+//
+// Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 //
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //

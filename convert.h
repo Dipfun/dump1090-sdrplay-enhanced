@@ -2,6 +2,8 @@
 //
 // convert.h: support for various IQ -> magnitude conversions
 //
+// Modifications: 2026-12-29 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -35,6 +37,8 @@ iq_convert_fn init_converter(input_format_t format,
                              int compute_power,
                              struct converter_state **out_state);
 
+uint16_t flush_iq_bandmatch(struct converter_state *state);
+void reset_converter(struct converter_state *state);
 void cleanup_converter(struct converter_state *state);
 
 #endif

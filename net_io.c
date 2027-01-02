@@ -1,7 +1,8 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // net_io.c: network handling.
+//
+// Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 //
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
@@ -54,6 +55,8 @@
 #include <inttypes.h>
 
 #include <assert.h>
+#include <limits.h>
+#include <stdarg.h>
 
 //
 // ============================= Networking =============================
@@ -570,8 +573,14 @@ static void modesSendSBSOutput(struct modesMessage *mm, struct aircraft *a) {
     } else if (Modes.use_hae && (mm->bFlags & MODES_ACFLAGS_ALTITUDE_HAE_VALID)) {
         p += sprintf(p, ",%dH", mm->altitude_hae);
     } else if (mm->bFlags & MODES_ACFLAGS_ALTITUDE_VALID) {
-        if (Modes.use_hae && (a->bFlags & MODES_ACFLAGS_HAE_DELTA_VALID)) {
-            p += sprintf(p, ",%dH", mm->altitude + a->hae_delta);
+        // Do not reconstruct a stale or rejected HAE outside the tracker.
+        // On the second message we can also be replaying a different first altitude.
+        // The difference must also come from a message that could be sent.
+        if (Modes.use_hae && a->altitude_hae_derived &&
+            (Modes.net_send_all || (a->send.has_delta && a->hae_delta == a->send.hae_delta)) &&
+            (a->bFlags & MODES_ACFLAGS_ALTITUDE_HAE_VALID) &&
+            mm->altitude == a->altitude) {
+            p += sprintf(p, ",%dH", a->altitude_hae);
         } else {
             p += sprintf(p, ",%d", mm->altitude);
         }
@@ -971,12 +980,17 @@ char *generateAircraftJson(const char *url_path, int *len) {
             p += snprintf(p, end-p, ",\"squawk\":\"%04x\"", a->modeA);
         if (a->bFlags & MODES_ACFLAGS_CALLSIGN_VALID)
             p += snprintf(p, end-p, ",\"flight\":\"%s\"", jsonEscapeString(a->flight));
-        if (a->bFlags & MODES_ACFLAGS_LATLON_VALID)
-            p += snprintf(p, end-p, ",\"lat\":%f,\"lon\":%f,\"nucp\":%u,\"seen_pos\":%.1f", a->lat, a->lon, a->pos_nuc, (now - a->seenLatLon)/1000.0);
+        if ((a->bFlags & MODES_ACFLAGS_LATLON_VALID) && (a->bFlags & MODES_ACFLAGS_LATLON_REL_OK)) {
+            if (trackPositionConfirmed(a))
+                p += snprintf(p, end-p, ",\"lat\":%f,\"lon\":%f,\"nucp\":%u,\"seen_pos\":%.1f", a->lat, a->lon, a->pos_nuc, (now - a->seenLatLon)/1000.0);
+        }
         if ((a->bFlags & MODES_ACFLAGS_AOG_VALID) && (a->bFlags & MODES_ACFLAGS_AOG))
             p += snprintf(p, end-p, ",\"altitude\":\"ground\"");
         else if (a->bFlags & MODES_ACFLAGS_ALTITUDE_VALID)
-            p += snprintf(p, end-p, ",\"altitude\":%d", a->altitude);
+            p += snprintf(p, end-p, ",\"altitude\":%d,\"seen_alt\":%.1f,\"alt_source\":\"%s\"",
+                          a->altitude,
+                          (now >= a->seenAltitude && a->seenAltitude > 0) ? (now - a->seenAltitude) / 1000.0 : 0.0,
+                          trackAltSourceName(a->altitude_source));
         if (a->bFlags & MODES_ACFLAGS_VERTRATE_VALID)
             p += snprintf(p, end-p, ",\"vert_rate\":%d", a->vert_rate);
         if (a->bFlags & MODES_ACFLAGS_HEADING_VALID)
@@ -1014,70 +1028,228 @@ char *generateAircraftJson(const char *url_path, int *len) {
     return buf;
 }
 
-static char * appendStatsJson(char *p,
-                              char *end,
-                              struct stats *st,
-                              const char *key)
+struct json_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+    int error;
+};
+
+static int json_buf_init(struct json_buf *jb, size_t initial_cap)
+{
+    if (initial_cap == 0 || initial_cap > (size_t)INT_MAX) {
+        jb->data = NULL;
+        jb->len = 0;
+        jb->cap = 0;
+        jb->error = 1;
+        return -1;
+    }
+    jb->data = (char *)malloc(initial_cap);
+    if (!jb->data) {
+        jb->len = 0;
+        jb->cap = 0;
+        jb->error = 1;
+        return -1;
+    }
+    jb->data[0] = '\0';
+    jb->len = 0;
+    jb->cap = initial_cap;
+    jb->error = 0;
+    return 0;
+}
+
+static void json_buf_free(struct json_buf *jb)
+{
+    free(jb->data);
+    jb->data = NULL;
+    jb->len = 0;
+    jb->cap = 0;
+}
+
+static int json_buf_reserve(struct json_buf *jb, size_t extra)
+{
+    if (jb->error)
+        return -1;
+    if (extra > (size_t)INT_MAX - jb->len - 1) {
+        jb->error = 1;
+        return -1;
+    }
+    size_t needed = jb->len + extra + 1;
+    if (needed <= jb->cap)
+        return 0;
+
+    size_t new_cap = jb->cap ? jb->cap : 1024;
+    while (new_cap < needed) {
+        if (new_cap > (size_t)INT_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+
+    char *new_data = (char *)realloc(jb->data, new_cap);
+    if (!new_data) {
+        jb->error = 1;
+        return -1;
+    }
+    jb->data = new_data;
+    jb->cap = new_cap;
+    return 0;
+}
+
+static int json_buf_appendf(struct json_buf *jb, const char *fmt, ...)
+{
+    va_list ap, ap_copy;
+    if (jb->error)
+        return -1;
+
+    va_start(ap, fmt);
+    va_copy(ap_copy, ap);
+    int n = vsnprintf(jb->data + jb->len, jb->cap - jb->len, fmt, ap);
+    va_end(ap);
+
+    if (n < 0) {
+        va_end(ap_copy);
+        jb->error = 1;
+        return -1;
+    }
+
+    if ((size_t)n >= jb->cap - jb->len) {
+        if (json_buf_reserve(jb, (size_t)n) < 0) {
+            va_end(ap_copy);
+            return -1;
+        }
+        int n2 = vsnprintf(jb->data + jb->len, jb->cap - jb->len, fmt, ap_copy);
+        va_end(ap_copy);
+        if (n2 < 0 || (size_t)n2 >= jb->cap - jb->len) {
+            jb->error = 1;
+            return -1;
+        }
+        jb->len += (size_t)n2;
+        return 0;
+    }
+
+    va_end(ap_copy);
+    jb->len += (size_t)n;
+    return 0;
+}
+
+// Append an array of message counts indexed by corrected bit count.
+static int appendBitCounts(struct json_buf *jb, const char *key, const uint32_t *counts)
+{
+    if (json_buf_appendf(jb, ",\"%s\":[%u", key, counts[0]) < 0)
+        return -1;
+    for (int i = 1; i <= MODES_V2_MAX_FIX; ++i) {
+        if (json_buf_appendf(jb, ",%u", counts[i]) < 0)
+            return -1;
+    }
+    return json_buf_appendf(jb, "]");
+}
+
+static int appendStatsJson(struct json_buf *jb,
+                           struct stats *st,
+                           const char *key)
 {
     int i;
 
-    p += snprintf(p, end-p,
-                  "\"%s\":{\"start\":%.1f,\"end\":%.1f",
-                  key,
-                  st->start / 1000.0,
-                  st->end / 1000.0);
+    if (json_buf_appendf(jb,
+                         "\"%s\":{\"start\":%.1f,\"end\":%.1f",
+                         key,
+                         st->start / 1000.0,
+                         st->end / 1000.0) < 0)
+        return -1;
 
     if (!Modes.net_only) {
-        p += snprintf(p, end-p,
-                      ",\"local\":{\"samples_processed\":%llu"
-                      ",\"samples_dropped\":%llu"
-                      ",\"modeac\":%u"
-                      ",\"modes\":%u"
-                      ",\"bad\":%u"
-                      ",\"unknown_icao\":%u",
-                      (unsigned long long)st->samples_processed,
-                      (unsigned long long)st->samples_dropped,
-                      st->demod_modeac,
-                      st->demod_preambles,
-                      st->demod_rejected_bad,
-                      st->demod_rejected_unknown_icao);
+        if (json_buf_appendf(jb,
+                             ",\"local\":{\"samples_processed\":%llu"
+                             ",\"samples_dropped\":%llu"
+                             ",\"modeac\":%u"
+                             ",\"modes\":%u"
+                             ",\"bad\":%u"
+                             ",\"unknown_icao\":%u",
+                             (unsigned long long)st->samples_processed,
+                             (unsigned long long)st->samples_dropped,
+                             st->demod_modeac,
+                             st->demod_preambles,
+                             st->demod_rejected_bad,
+                             st->demod_rejected_unknown_icao) < 0)
+            return -1;
 
-        for (i=0; i <= Modes.nfix_crc; ++i) {
-            if (i == 0) p += snprintf(p, end-p, ",\"accepted\":[%u", st->demod_accepted[i]);
-            else p += snprintf(p, end-p, ",%u", st->demod_accepted[i]);
+        int max_fix_bits = Modes.nfix_crc;
+        if ((Modes.nfix_crc >= 1 && Modes.fix_soft2) || st->demod_accepted[2] > 0) {
+            if (max_fix_bits < 2)
+                max_fix_bits = 2;
+        }
+        if (max_fix_bits > MODES_MAX_BITERRORS)
+            max_fix_bits = MODES_MAX_BITERRORS;
+        for (i=0; i <= max_fix_bits; ++i) {
+            if (i == 0) {
+                if (json_buf_appendf(jb, ",\"accepted\":[%u", st->demod_accepted[i]) < 0)
+                    return -1;
+            } else {
+                if (json_buf_appendf(jb, ",%u", st->demod_accepted[i]) < 0)
+                    return -1;
+            }
         }
 
-        p += snprintf(p, end-p, "]");
+        if (json_buf_appendf(jb, "],\"v2_corrected\":[%u", st->v2_corrected[0]) < 0)
+            return -1;
+        for (i = 1; i <= MODES_V2_MAX_FIX; ++i) {
+            if (json_buf_appendf(jb, ",%u", st->v2_corrected[i]) < 0)
+                return -1;
+        }
 
-        if (st->signal_power_sum > 0 && st->signal_power_count > 0)
-            p += snprintf(p, end-p,",\"signal\":%.1f", 10 * log10(st->signal_power_sum / st->signal_power_count));
-        if (st->noise_power_sum > 0 && st->noise_power_count > 0)
-            p += snprintf(p, end-p,",\"noise\":%.1f", 10 * log10(st->noise_power_sum / st->noise_power_count));
-        if (st->peak_signal_power > 0)
-            p += snprintf(p, end-p,",\"peak_signal\":%.1f", 10 * log10(st->peak_signal_power));
+        if (json_buf_appendf(jb, "]") < 0)
+            return -1;
 
-        p += snprintf(p, end-p,",\"strong_signals\":%d}", st->strong_signal_count);
+        if (st->signal_power_sum > 0 && st->signal_power_count > 0) {
+            if (json_buf_appendf(jb, ",\"signal\":%.1f", 10 * log10(st->signal_power_sum / st->signal_power_count)) < 0)
+                return -1;
+        }
+        if (st->noise_power_sum > 0 && st->noise_power_count > 0) {
+            if (json_buf_appendf(jb, ",\"noise\":%.1f", 10 * log10(st->noise_power_sum / st->noise_power_count)) < 0)
+                return -1;
+        }
+        if (st->peak_signal_power > 0) {
+            if (json_buf_appendf(jb, ",\"peak_signal\":%.1f", 10 * log10(st->peak_signal_power)) < 0)
+                return -1;
+        }
+
+        if (json_buf_appendf(jb, ",\"strong_signals\":%d}", st->strong_signal_count) < 0)
+            return -1;
     }
 
     if (Modes.net) {
-        p += snprintf(p, end-p,
-                      ",\"remote\":{\"modeac\":%u"
-                      ",\"modes\":%u"
-                      ",\"bad\":%u"
-                      ",\"unknown_icao\":%u",
-                      st->remote_received_modeac,
-                      st->remote_received_modes,
-                      st->remote_rejected_bad,
-                      st->remote_rejected_unknown_icao);
+        if (json_buf_appendf(jb,
+                             ",\"remote\":{\"modeac\":%u"
+                             ",\"modes\":%u"
+                             ",\"bad\":%u"
+                             ",\"unknown_icao\":%u",
+                             st->remote_received_modeac,
+                             st->remote_received_modes,
+                             st->remote_rejected_bad,
+                             st->remote_rejected_unknown_icao) < 0)
+            return -1;
 
         for (i=0; i <= Modes.nfix_crc; ++i) {
-            if (i == 0) p += snprintf(p, end-p, ",\"accepted\":[%u", st->remote_accepted[i]);
-            else p += snprintf(p, end-p, ",%u", st->remote_accepted[i]);
+            if (i == 0) {
+                if (json_buf_appendf(jb, ",\"accepted\":[%u", st->remote_accepted[i]) < 0)
+                    return -1;
+            } else {
+                if (json_buf_appendf(jb, ",%u", st->remote_accepted[i]) < 0)
+                    return -1;
+            }
         }
 
-        p += snprintf(p, end-p, "]");
+        if (json_buf_appendf(jb, "]},\"http_requests\":%u", st->http_requests) < 0)
+            return -1;
 
-        p += snprintf(p, end-p, "},\"http_requests\":%u", st->http_requests);
+        if (json_buf_appendf(jb, ",\"net_output\":{\"send_all\":%s", Modes.net_send_all ? "true" : "false") < 0 ||
+            appendBitCounts(jb, "sent", st->net_sent) < 0 ||
+            appendBitCounts(jb, "unverifiable", st->net_unverifiable) < 0 ||
+            appendBitCounts(jb, "inconsistent", st->net_inconsistent) < 0 ||
+            json_buf_appendf(jb, "}") < 0)
+            return -1;
     }
 
     {
@@ -1085,79 +1257,132 @@ static char * appendStatsJson(char *p,
         uint64_t reader_cpu_millis = (uint64_t)st->reader_cpu.tv_sec*1000UL + st->reader_cpu.tv_nsec/1000000UL;
         uint64_t background_cpu_millis = (uint64_t)st->background_cpu.tv_sec*1000UL + st->background_cpu.tv_nsec/1000000UL;
 
-        p += snprintf(p, end-p,
-                      ",\"cpr\":{\"surface\":%u"
-                      ",\"airborne\":%u"
-                      ",\"global_ok\":%u"
-                      ",\"global_bad\":%u"
-                      ",\"global_range\":%u"
-                      ",\"global_speed\":%u"
-                      ",\"global_skipped\":%u"
-                      ",\"local_ok\":%u"
-                      ",\"local_aircraft_relative\":%u"
-                      ",\"local_receiver_relative\":%u"
-                      ",\"local_skipped\":%u"
-                      ",\"local_range\":%u"
-                      ",\"local_speed\":%u"
-                      ",\"filtered\":%u}"
-                      ",\"altitude_suppressed\":%u"
-                      ",\"cpu\":{\"demod\":%llu,\"reader\":%llu,\"background\":%llu}"
-                      ",\"tracks\":{\"all\":%u"
-                      ",\"single_message\":%u}"
-                      ",\"messages\":%u}",
-                      st->cpr_surface,
-                      st->cpr_airborne,
-                      st->cpr_global_ok,
-                      st->cpr_global_bad,
-                      st->cpr_global_range_checks,
-                      st->cpr_global_speed_checks,
-                      st->cpr_global_skipped,
-                      st->cpr_local_ok,
-                      st->cpr_local_aircraft_relative,
-                      st->cpr_local_receiver_relative,
-                      st->cpr_local_skipped,
-                      st->cpr_local_range_checks,
-                      st->cpr_local_speed_checks,
-                      st->cpr_filtered,
-                      st->suppressed_altitude_messages,
-                      (unsigned long long)demod_cpu_millis,
-                      (unsigned long long)reader_cpu_millis,
-                      (unsigned long long)background_cpu_millis,
-                      st->unique_aircraft,
-                      st->single_message_aircraft,
-                      st->messages_total);
+        if (json_buf_appendf(jb,
+                             ",\"cpr\":{\"surface\":%u"
+                             ",\"airborne\":%u"
+                             ",\"global_ok\":%u"
+                             ",\"global_bad\":%u"
+                             ",\"global_range\":%u"
+                             ",\"global_speed\":%u"
+                             ",\"global_skipped\":%u"
+                             ",\"local_ok\":%u"
+                             ",\"local_aircraft_relative\":%u"
+                             ",\"local_receiver_relative\":%u"
+                             ",\"local_skipped\":%u"
+                             ",\"local_range\":%u"
+                             ",\"local_speed\":%u"
+                             ",\"filtered\":%u"
+                             ",\"soft2_rejected\":%u}"
+                             ",\"altitude_suppressed\":%u"
+                             ",\"altitude_rejected_source\":%u"
+                             ",\"altitude_pending\":%u"
+                             ",\"altitude_rejected_jump\":%u"
+                             ",\"altitude_confirmed\":%u"
+                             ",\"cpu\":{\"demod\":%llu,\"reader\":%llu,\"background\":%llu}"
+                             ",\"tracks\":{\"all\":%u"
+                             ",\"single_message\":%u}"
+                             ",\"messages\":%u}",
+                             st->cpr_surface,
+                             st->cpr_airborne,
+                             st->cpr_global_ok,
+                             st->cpr_global_bad,
+                             st->cpr_global_range_checks,
+                             st->cpr_global_speed_checks,
+                             st->cpr_global_skipped,
+                             st->cpr_local_ok,
+                             st->cpr_local_aircraft_relative,
+                             st->cpr_local_receiver_relative,
+                             st->cpr_local_skipped,
+                             st->cpr_local_range_checks,
+                             st->cpr_local_speed_checks,
+                             st->cpr_filtered,
+                             st->cpr_soft2_rejected,
+                             st->suppressed_altitude_messages,
+                             st->altitude_rejected_source,
+                             st->altitude_pending,
+                             st->altitude_rejected_jump,
+                             st->altitude_confirmed,
+                             (unsigned long long)demod_cpu_millis,
+                             (unsigned long long)reader_cpu_millis,
+                             (unsigned long long)background_cpu_millis,
+                             st->unique_aircraft,
+                             st->single_message_aircraft,
+                             st->messages_total) < 0)
+            return -1;
     }
 
-    return p;
+    return 0;
 }
-    
+
 char *generateStatsJson(const char *url_path, int *len) {
     struct stats add;
-    char *buf = (char *) malloc(4096), *p = buf, *end = buf + 4096;
+    struct json_buf jb;
 
     MODES_NOTUSED(url_path);
 
-    p += snprintf(p, end-p, "{\n");
-    p = appendStatsJson(p, end, &Modes.stats_current, "latest");
-    p += snprintf(p, end-p, ",\n");
+    if (len)
+        *len = 0;
 
-    p = appendStatsJson(p, end, &Modes.stats_1min[Modes.stats_latest_1min], "last1min");
-    p += snprintf(p, end-p, ",\n");
+    if (json_buf_init(&jb, 4096) < 0)
+        return NULL;
 
-    p = appendStatsJson(p, end, &Modes.stats_5min, "last5min");
-    p += snprintf(p, end-p, ",\n");
-
-    p = appendStatsJson(p, end, &Modes.stats_15min, "last15min");
-    p += snprintf(p, end-p, ",\n");
+    if (json_buf_appendf(&jb, "{\n") < 0 ||
+        appendStatsJson(&jb, &Modes.stats_current, "latest") < 0 ||
+        json_buf_appendf(&jb, ",\n") < 0 ||
+        appendStatsJson(&jb, &Modes.stats_1min[Modes.stats_latest_1min], "last1min") < 0 ||
+        json_buf_appendf(&jb, ",\n") < 0 ||
+        appendStatsJson(&jb, &Modes.stats_5min, "last5min") < 0 ||
+        json_buf_appendf(&jb, ",\n") < 0 ||
+        appendStatsJson(&jb, &Modes.stats_15min, "last15min") < 0 ||
+        json_buf_appendf(&jb, ",\n") < 0) {
+        json_buf_free(&jb);
+        return NULL;
+    }
 
     add_stats(&Modes.stats_alltime, &Modes.stats_current, &add);
-    p = appendStatsJson(p, end, &add, "total");
-    p += snprintf(p, end-p, "\n}\n");    
+    if (appendStatsJson(&jb, &add, "total") < 0) {
+        json_buf_free(&jb);
+        return NULL;
+    }
+    if (!Modes.net_only) {
+        int cfg = Modes.preamble_contrast;
+        if (cfg <= 0)
+            cfg = D8M_PREAMBLE_CONTRAST_DEFAULT;
+        else if (cfg < D8M_PREAMBLE_CONTRAST_MIN)
+            cfg = D8M_PREAMBLE_CONTRAST_MIN;
+        else if (cfg > D8M_PREAMBLE_CONTRAST_MAX)
+            cfg = D8M_PREAMBLE_CONTRAST_MAX;
 
-    assert(p <= end);
+        int eff = cfg + (Modes.preamble_contrast_adaptive ? Modes.preamble_contrast_offset : 0);
+        if (eff < D8M_PREAMBLE_CONTRAST_MIN)
+            eff = D8M_PREAMBLE_CONTRAST_MIN;
+        else if (eff > D8M_PREAMBLE_CONTRAST_MAX)
+            eff = D8M_PREAMBLE_CONTRAST_MAX;
 
-    *len = p-buf;
-    return buf;
+        int shedding_active = (Modes.preamble_contrast_adaptive && eff > cfg) ? 1 : 0;
+        if (json_buf_appendf(&jb,
+                             ",\n\"preamble_contrast_8000\":{\"configured\":%d"
+                             ",\"effective\":%d"
+                             ",\"adaptive_enabled\":%s"
+                             ",\"shedding_active\":%s"
+                             ",\"shedding_events\":%llu}",
+                             cfg,
+                             eff,
+                             Modes.preamble_contrast_adaptive ? "true" : "false",
+                             shedding_active ? "true" : "false",
+                             (unsigned long long)Modes.preamble_shed_events) < 0) {
+            json_buf_free(&jb);
+            return NULL;
+        }
+    }
+    if (json_buf_appendf(&jb, "\n}\n") < 0) {
+        json_buf_free(&jb);
+        return NULL;
+    }
+
+    if (len)
+        *len = (int)jb.len;
+    return jb.data;
 }
 
 //
@@ -1165,10 +1390,19 @@ char *generateStatsJson(const char *url_path, int *len) {
 //
 char *generateReceiverJson(const char *url_path, int *len)
 {
-    char *buf = (char *) malloc(1024), *p = buf;
+    size_t bufsize = 1024;
+    char *buf = (char *) malloc(bufsize);
+    size_t off = 0;
+    int written;
     int history_size;
 
     MODES_NOTUSED(url_path);
+
+    if (!buf) {
+        if (len)
+            *len = 0;
+        return NULL;
+    }
 
     // work out number of valid history entries
     if (Modes.json_aircraft_history[HISTORY_SIZE-1].content == NULL)
@@ -1176,29 +1410,50 @@ char *generateReceiverJson(const char *url_path, int *len)
     else
         history_size = HISTORY_SIZE;
 
-    p += sprintf(p, "{ " \
-                 "\"version\" : \"%s\", "
-                 "\"refresh\" : %.0f, "
-                 "\"history\" : %d",
-                 MODES_DUMP1090_VERSION, 1.0*Modes.json_interval, history_size);
+    written = snprintf(buf + off, bufsize - off, "{ "
+                       "\"version\" : \"%s\", "
+                       "\"refresh\" : %.0f, "
+                       "\"history\" : %d",
+                       MODES_DUMP1090_VERSION, 1.0*Modes.json_interval, history_size);
+    if (written < 0 || (size_t)written >= bufsize - off) {
+        free(buf);
+        if (len)
+            *len = 0;
+        return NULL;
+    }
+    off += (size_t)written;
 
     if (Modes.json_location_accuracy && (Modes.fUserLat != 0.0 || Modes.fUserLon != 0.0)) {
         if (Modes.json_location_accuracy == 1) {
-            p += sprintf(p, ", "                \
-                         "\"lat\" : %.2f, "
-                         "\"lon\" : %.2f",
-                         Modes.fUserLat, Modes.fUserLon);  // round to 2dp - about 0.5-1km accuracy - for privacy reasons
+            written = snprintf(buf + off, bufsize - off, ", "
+                               "\"lat\" : %.2f, "
+                               "\"lon\" : %.2f",
+                               Modes.fUserLat, Modes.fUserLon);  // round to 2dp - about 0.5-1km accuracy - for privacy reasons
         } else {
-            p += sprintf(p, ", "                \
-                         "\"lat\" : %.6f, "
-                         "\"lon\" : %.6f",
-                         Modes.fUserLat, Modes.fUserLon);  // exact location
+            written = snprintf(buf + off, bufsize - off, ", "
+                               "\"lat\" : %.6f, "
+                               "\"lon\" : %.6f",
+                               Modes.fUserLat, Modes.fUserLon);  // exact location
         }
+        if (written < 0 || (size_t)written >= bufsize - off) {
+            free(buf);
+            if (len)
+                *len = 0;
+            return NULL;
+        }
+        off += (size_t)written;
     }
 
-    p += sprintf(p, " }\n");
+    written = snprintf(buf + off, bufsize - off, " }\n");
+    if (written < 0 || (size_t)written >= bufsize - off) {
+        free(buf);
+        if (len)
+            *len = 0;
+        return NULL;
+    }
+    off += (size_t)written;
 
-    *len = (p - buf);
+    *len = (int)off;
     return buf;
 }
 
@@ -1227,35 +1482,86 @@ void writeJsonToFile(const char *file, char * (*generator) (const char *,int*))
     char tmppath[PATH_MAX];
     int fd;
     int len = 0;
+    int pathlen;
     mode_t mask;
-    char *content;
+    char *content = NULL;
 
     if (!Modes.json_dir)
         return;
 
-    snprintf(tmppath, PATH_MAX, "%s/%s.XXXXXX", Modes.json_dir, file);
-    tmppath[PATH_MAX-1] = 0;
-    fd = mkstemp(tmppath);
-    if (fd < 0)
+    pathlen = snprintf(tmppath, PATH_MAX, "%s/%s.XXXXXX", Modes.json_dir, file);
+    if (pathlen < 0 || pathlen >= PATH_MAX) {
+        fprintf(stderr, "Error writing JSON file '%s': path too long for directory '%s'\n",
+                file, Modes.json_dir);
+        Modes.json_write_error = 1;
         return;
+    }
+
+    fd = mkstemp(tmppath);
+    if (fd < 0) {
+        fprintf(stderr, "Error creating temporary JSON file '%s': %s\n",
+                tmppath, strerror(errno));
+        Modes.json_write_error = 1;
+        return;
+    }
     
     mask = umask(0);
     umask(mask);
     fchmod(fd, 0644 & ~mask);
 
-    snprintf(pathbuf, PATH_MAX, "/data/%s", file);
-    pathbuf[PATH_MAX-1] = 0;
-    content = generator(pathbuf, &len);
-
-    if (write(fd, content, len) != len)
+    pathlen = snprintf(pathbuf, PATH_MAX, "/data/%s", file);
+    if (pathlen < 0 || pathlen >= PATH_MAX) {
+        fprintf(stderr, "Error writing JSON file '%s': virtual path too long\n", file);
+        Modes.json_write_error = 1;
         goto error_1;
+    }
+    content = generator(pathbuf, &len);
+    if (!content) {
+        fprintf(stderr, "Error generating JSON content for '%s'\n", file);
+        Modes.json_write_error = 1;
+        goto error_1;
+    }
 
-    if (close(fd) < 0)
+    {
+        ssize_t total_written = 0;
+        while (total_written < len) {
+            ssize_t nw = write(fd, content + total_written, (size_t)(len - total_written));
+            if (nw < 0) {
+                if (errno == EINTR)
+                    continue;
+                fprintf(stderr, "Error writing JSON file '%s': %s\n",
+                        tmppath, strerror(errno));
+                Modes.json_write_error = 1;
+                goto error_1;
+            }
+            if (nw == 0) {
+                fprintf(stderr, "Error writing JSON file '%s': short write\n", tmppath);
+                Modes.json_write_error = 1;
+                goto error_1;
+            }
+            total_written += nw;
+        }
+    }
+
+    if (close(fd) < 0) {
+        fprintf(stderr, "Error closing JSON file '%s': %s\n",
+                tmppath, strerror(errno));
+        Modes.json_write_error = 1;
         goto error_2;
+    }
 
-    snprintf(pathbuf, PATH_MAX, "%s/%s", Modes.json_dir, file);
-    pathbuf[PATH_MAX-1] = 0;
-    rename(tmppath, pathbuf);
+    pathlen = snprintf(pathbuf, PATH_MAX, "%s/%s", Modes.json_dir, file);
+    if (pathlen < 0 || pathlen >= PATH_MAX) {
+        fprintf(stderr, "Error renaming JSON file '%s': destination path too long\n", file);
+        Modes.json_write_error = 1;
+        goto error_2;
+    }
+    if (rename(tmppath, pathbuf) < 0) {
+        fprintf(stderr, "Error renaming JSON file '%s' to '%s': %s\n",
+                tmppath, pathbuf, strerror(errno));
+        Modes.json_write_error = 1;
+        goto error_2;
+    }
     free(content);
     return;
 

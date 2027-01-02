@@ -10,3 +10,5 @@ http://www.free-country-flags.com/
 
 Creative Commons Attribution-ShareAlike 3.0 Unported License
 http://creativecommons.org/licenses/by-sa/3.0/
+
+Full licence text: ../../LICENSES/CC-BY-SA-3.0.txt.

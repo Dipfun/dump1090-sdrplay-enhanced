@@ -7,3 +7,4 @@
 drawing.h
 testbench.c
 *.stackdump
+__pycache__/

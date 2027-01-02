@@ -1,7 +1,8 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // dump1090.h: main program header
+//
+// Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 //
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
@@ -53,11 +54,11 @@
 
 // Default version number, if not overriden by the Makefile
 #ifndef MODES_DUMP1090_VERSION
-#define MODES_DUMP1090_VERSION     "v1.47-SDRplay"
+#define MODES_DUMP1090_VERSION     "V2.1"
 #endif
 
 #ifndef MODES_DUMP1090_VARIANT
-# define MODES_DUMP1090_VARIANT     "dump1090-mutability"
+# define MODES_DUMP1090_VARIANT     "dump1090-sdrplay"
 #endif
 
 // ============================= Include files ==========================
@@ -228,10 +229,12 @@ typedef void *HANDLE;
 #include "demod_2000.h"
 #include "demod_2400.h"
 #include "demod_8000.h"
+#include "demod_v2.h"
 #include "stats.h"
 #include "cpr.h"
 #include "icao_filter.h"
 #include "convert.h"
+#include "send_filter.h"
 #ifdef SDRPLAY
 #include <sdrplay_api.h>
 #endif
@@ -241,10 +244,13 @@ typedef void *HANDLE;
 // Structure representing one magnitude buffer
 struct mag_buf {
     uint16_t       *data;            // Magnitude data. Starts with Modes.trailing_samples worth of overlap from the previous block
+    int16_t        *iq_data;         // V2: DC-removed interleaved I/Q data (2 * (length + trailing_samples) int16_t)
     unsigned        length;          // Number of valid samples _after_ overlap. Total buffer length is buf->length + Modes.trailing_samples.
     uint64_t        sampleTimestamp; // Clock timestamp of the start of this block, 12MHz clock
     struct timespec sysTimestamp;    // Estimated system time at start of block
     uint32_t        dropped;         // Number of dropped samples preceding this buffer
+    int             discontinuous;   // Stream reset, even when the number of lost samples is unknown
+    int             end_of_input;    // 8 MHz file tail only, no new samples
     double          total_power;     // Sum of per-sample input power (in the range [0.0,1.0] per sample), or 0 if not measured
 };
 
@@ -272,6 +278,8 @@ struct {                             // Internal state
     uint16_t       *maglut;          // I/Q -> Magnitude lookup table
     uint16_t       *log10lut;        // Magnitude -> log10 lookup table
     volatile sig_atomic_t exit;      // Exit from the main loop when true
+    volatile sig_atomic_t input_error; // Non-zero if input read error or truncated sample occurred
+    volatile sig_atomic_t json_write_error; // Non-zero if writing JSON output failed
 
     // Sample conversion
     int            dc_filter;        // should we apply a DC filter?
@@ -297,8 +305,8 @@ struct {                             // Internal state
     int           max_sig;
     unsigned int  data_index;
     // demod_8000
-    int         *d8m_dbuf;                              // main data buffer
-
+    int         d8m_carry_skip;    // Remaining strict scan skip in the next contiguous buffer
+    uint64_t    d8m_expected_ts;
     int         d8m_phase_av_acc;                       // lowpass match memory
     int         d8m_backtrack_phase_av_acc;             // saved version in case of backtrack
     int         d8m_window;                             // current index in match window
@@ -306,9 +314,6 @@ struct {                             // Internal state
     int         d8m_start_phase;                        // intial phase chosen for match
     int         d8m_phase[D8M_NUM_PHASES];              // sliding window for each phase
     int         d8m_backtrack_phase[D8M_NUM_PHASES];    // saved version in case of backtrack
-
-    int         *d8m_match_ar;                          // match values over current window
-    int         *d8m_phase_ar;                          // best phase choices over current window
 
     // Networking
     char           aneterr[ANET_ERR_LEN];
@@ -327,6 +332,28 @@ struct {                             // Internal state
     // Configuration
     char *filename;                  // Input form file, --ifile option
     int   oversample;
+    int   filter_extra;              // Extra weight of each central sample, 0..2
+    int   phase_wide;                // Experimental strict +/-2 fallback
+    int   stats_8m;                  // Include calibration counters in --stats
+    int   preamble_single;           // Experimental 8 MHz single-interference fallback
+    int   preamble_contrast;        // 8 MHz pulse level over quiet slots, in percent (default 150)
+    int   preamble_contrast_adaptive; // 1 = adaptive shedding on samples_dropped (default), 0 = fixed
+    int   preamble_contrast_offset; // Temporary adaptive offset added on samples_dropped
+    uint32_t preamble_shed_clean_bufs; // Consecutive buffers with dropped == 0 while shedding
+    uint64_t preamble_shed_events;     // Count of adaptive contrast step-ups
+    int   weak_detect;                 // 0=none(V1.1.0 default), 1=p5_iq_hybrid (opt-in)
+    int   iq_bandmatch_active;         // 1 when convert_sc16_iq_bandmatch [1,2,1]/4 FIR is active
+    int   demod_v2_select;             // -1=auto (V2-A5 default at 8 MHz), 0=V1, 1=V2
+    int   v2_arch;                     // Active V2 architecture (0=V1 off, 1..6=A1..A6; default A5 at 8 MHz)
+    int   v2_rate;                     // Optional V2 sample rate override (8000000 default, or 2400000)
+    int   v2_no_soft;                  // V2 diagnostic ablation: disable soft GF(2) / apriori / AP repairs
+    int   v2_soft_quality;             // Minimum quality (0..1000) for multi-bit soft repairs, 0 = no check
+    int   v2_no_sic;                   // V2 diagnostic ablation: disable Complex I/Q SIC
+    int   v2_no_rfmem;                 // V2 diagnostic ablation: disable RF carrier frequency memory
+    int   v2_no_diffpre;               // V2 diagnostic ablation: disable differential-phase preamble trigger
+    int   v2_no_chirp;                 // V2 diagnostic ablation: disable adaptive phase smoother / chirp
+    int   v2_stats;                    // Print detailed V2 internal counters at exit
+    const char *v2_frame_log;          // Optional V2 per-frame audit log path (borrowed from argv)
 #ifdef SDRPLAY
     int   oversampleDecMode;
     int   ifMode;
@@ -335,6 +362,13 @@ struct {                             // Internal state
     int   disableDabNotch;
     int   enable_biasT;
     int   adsbMode;
+    int   adsbModeExplicit;
+    int   rsp_lna_state;
+    int   rsp_lna_state_explicit;
+    int   rsp_ifgr;
+    int   rsp_ifgr_explicit;
+    int   rsp_gain_mode;
+    int   rsp_gain_mode_explicit;
     sdrplay_api_Rsp2_AntennaSelectT antenna_port;
     sdrplay_api_RspDx_AntennaSelectT Dxantenna_port;
     sdrplay_api_TunerSelectT tuner;
@@ -343,6 +377,12 @@ struct {                             // Internal state
 #endif
     int   phase_enhance;             // Enable phase enhancement if true
     int   nfix_crc;                  // Number of crc bit error(s) to correct
+    int   soft2_candidates;          // 0 = legacy, experimental 4..6
+    int   soft2_shape;               // 1 ranks weak bits, 2 overlap in ME, 3 phys6 (experimental)
+    int   soft1_guard;               // 1 = experimental physical guard on 8 MHz DF17/18 1-bit fixes
+    int   fix_soft2;                 // Enable 8 MHz soft-decision 2-bit recovery
+    int   position_confirm;          // Agreeing positions required to emit lat/lon in JSON
+    int   debug_alt;                 // Opt-in rate-limited altitude jump diagnostics on stderr
     int   check_crc;                 // Only display messages with good CRC
     int   raw;                       // Raw output format
     int   mode_ac;                   // Enable decoding of SSR Modes A & C
@@ -361,6 +401,7 @@ struct {                             // Internal state
     char *net_bind_address;          // Bind address
     int   net_sndbuf_size;           // TCP output buffer size (64Kb * 2^n)
     int   net_verbatim;              // if true, send the original message, not the CRC-corrected one
+    int   net_send_all;              // if true, also send repaired messages that could not be confirmed
     int   forward_mlat;              // allow forwarding of mlat messages to output ports
     int   quiet;                     // Suppress stdout
     uint32_t show_only;              // Only show messages from this ICAO
@@ -467,6 +508,11 @@ struct modesMessage {
     int  altitude;
     int  unit; 
     int  bFlags;                // Flags related to fields in this structure
+
+    // Decision for network clients, see send_filter.h
+    send_verdict_t send_verdict;
+    int    send_has_pos;        // send_lat/send_lon come from trusted messages only
+    double send_lat, send_lon;
 };
 
 // This one needs modesMessage:
@@ -491,6 +537,7 @@ int  ModeAToModeC      (unsigned int ModeA);
 int modesMessageLenByType(int type);
 int scoreModesMessage(unsigned char *msg, int validbits);
 int decodeModesMessage (struct modesMessage *mm, unsigned char *msg);
+int decodeModesMessageCorrected (struct modesMessage *mm, unsigned char *msg, int correctedbits);
 void displayModesMessage(struct modesMessage *mm);
 void useModesMessage    (struct modesMessage *mm);
 //

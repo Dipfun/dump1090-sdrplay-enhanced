@@ -2,6 +2,8 @@
 //
 // crc.h: Mode S CRC calculation and error correction.
 //
+// Modifications: 2026-12-26 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2014,2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -36,6 +38,27 @@ static uint32_t crc_table[256];
 // correction tables.
 static uint32_t single_bit_syndrome[112];
 
+// O(1) open-addressed hash tables of 1-bit (107) and 2-bit (5,671) syndromes in [5..111]
+// (512 + 16,384 slots = ~98.5 KB BSS, L2-resident on Raspberry Pi 4).
+#define MODES_SYN1_HASH_BITS 9
+#define MODES_SYN1_HASH_SIZE (1u << MODES_SYN1_HASH_BITS)
+#define MODES_SYN1_HASH_MASK (MODES_SYN1_HASH_SIZE - 1u)
+
+#define MODES_SYN2_HASH_BITS 14
+#define MODES_SYN2_HASH_SIZE (1u << MODES_SYN2_HASH_BITS)
+#define MODES_SYN2_HASH_MASK (MODES_SYN2_HASH_SIZE - 1u)
+
+static uint32_t syn1_hash_keys[MODES_SYN1_HASH_SIZE];
+static int8_t   syn1_hash_bits[MODES_SYN1_HASH_SIZE];
+
+static uint32_t syn2_hash_keys[MODES_SYN2_HASH_SIZE];
+static uint16_t syn2_hash_pairs[MODES_SYN2_HASH_SIZE];
+
+static inline uint32_t syn_hash_idx(uint32_t syn, unsigned bits, uint32_t mask)
+{
+    return ((syn * 2654435761u) >> (32 - bits)) & mask;
+}
+
 static void initLookupTables()
 {
     int i;
@@ -60,6 +83,38 @@ static void initLookupTables()
         single_bit_syndrome[i] = modesChecksum(msg, 112);
         msg[i/8] ^= 1 << (7 - (i & 7));
     }
+
+    memset(syn1_hash_keys, 0, sizeof(syn1_hash_keys));
+    memset(syn1_hash_bits, -1, sizeof(syn1_hash_bits));
+    for (i = 5; i < 112; ++i) {
+        uint32_t syn = single_bit_syndrome[i];
+        uint32_t idx = syn_hash_idx(syn, MODES_SYN1_HASH_BITS, MODES_SYN1_HASH_MASK);
+        while (syn1_hash_keys[idx] != 0)
+            idx = (idx + 1u) & MODES_SYN1_HASH_MASK;
+        syn1_hash_keys[idx] = syn;
+        syn1_hash_bits[idx] = (int8_t)i;
+    }
+
+    memset(syn2_hash_keys, 0, sizeof(syn2_hash_keys));
+    memset(syn2_hash_pairs, 0, sizeof(syn2_hash_pairs));
+    for (i = 5; i < 112; ++i) {
+        uint32_t si = single_bit_syndrome[i];
+        for (int j = i + 1; j < 112; ++j) {
+            uint32_t syn = si ^ single_bit_syndrome[j];
+            uint32_t idx = syn_hash_idx(syn, MODES_SYN2_HASH_BITS, MODES_SYN2_HASH_MASK);
+            while (syn2_hash_keys[idx] != 0)
+                idx = (idx + 1u) & MODES_SYN2_HASH_MASK;
+            syn2_hash_keys[idx] = syn;
+            syn2_hash_pairs[idx] = (uint16_t)(((uint16_t)i << 8) | (uint16_t)j);
+        }
+    }
+}
+
+uint32_t modesBitSyndrome(int bit)
+{
+    if (bit < 0 || bit >= 112)
+        return 0;
+    return single_bit_syndrome[bit];
 }
 
 uint32_t modesChecksum(uint8_t *message, int bits)
@@ -205,6 +260,12 @@ static struct errorinfo *prepareErrorTable(int bits, int max_correct, int max_de
 #endif
 
     table = malloc(maxsize * sizeof(struct errorinfo));
+    if (!table) {
+        fprintf(stderr, "Failed to allocate CRC error correction table (%zu bytes)\n",
+                (size_t)maxsize * sizeof(struct errorinfo));
+        *size_out = 0;
+        return NULL;
+    }
     base_entry.syndrome = 0;
     base_entry.errors = 0;
     for (i = 0; i < MODES_MAX_BITERRORS; ++i)
@@ -298,8 +359,14 @@ static struct errorinfo *prepareErrorTable(int bits, int max_correct, int max_de
 
     if (usedsize < maxsize) {
 #ifdef CRCDEBUG
+        struct errorinfo *shrunk;
         fprintf(stderr, "Shrinking table from %d to %d..\n", maxsize, usedsize);
-        table = realloc(table, usedsize * sizeof(struct errorinfo));
+        shrunk = realloc(table, usedsize * sizeof(struct errorinfo));
+        if (shrunk) {
+            table = shrunk;
+        } else {
+            fprintf(stderr, "Warning: realloc failed while shrinking CRC table; keeping original buffer.\n");
+        }
 #endif
     }
     
@@ -309,6 +376,12 @@ static struct errorinfo *prepareErrorTable(int bits, int max_correct, int max_de
     {
         // Check the table.
         unsigned char *msg = malloc(bits/8);
+        if (!msg) {
+            fprintf(stderr, "Failed to allocate temporary message buffer for CRC table check\n");
+            free(table);
+            *size_out = 0;
+            return NULL;
+        }
 
         for (i = 0; i < usedsize; ++i) {
             int j;
@@ -352,23 +425,38 @@ static struct errorinfo *prepareErrorTable(int bits, int max_correct, int max_de
     return table;
 }
 
-// Precompute syndrome tables for 56- and 112-bit messages.
-void modesChecksumInit(int fixBits)
+// Release precomputed CRC error correction tables.
+void modesChecksumCleanup(void)
 {
+    free(bitErrorTable_short);
+    free(bitErrorTable_long);
+    bitErrorTable_short = NULL;
+    bitErrorTable_long = NULL;
+    bitErrorTableSize_short = 0;
+    bitErrorTableSize_long = 0;
+}
+
+// Precompute syndrome tables for 56- and 112-bit messages.
+// Returns 0 on success, -1 on allocation failure.
+int modesChecksumInit(int fixBits)
+{
+    modesChecksumCleanup();
     initLookupTables();
 
     switch (fixBits) {
     case 0:
-        bitErrorTable_short = bitErrorTable_long = NULL;
-        bitErrorTableSize_short = bitErrorTableSize_long = 0;
-        break;
+        return 0;
 
     case 1:
         // For 1 bit correction, we have 100% coverage up to 4 bit detection, so don't bother
         // with flagging collisions there.
         bitErrorTable_short = prepareErrorTable(MODES_SHORT_MSG_BITS, 1, 1, &bitErrorTableSize_short);
         bitErrorTable_long = prepareErrorTable(MODES_LONG_MSG_BITS, 1, 1, &bitErrorTableSize_long);
-        break;
+        if (!bitErrorTable_short || !bitErrorTable_long) {
+            modesChecksumCleanup();
+            return -1;
+        }
+        return 0;
 
     default:
         // Detect out to 4 bit errors; this reduces our 2-bit coverage to about 65%.
@@ -376,8 +464,13 @@ void modesChecksumInit(int fixBits)
         fprintf(stderr, "Preparing error correction tables.. ");
         bitErrorTable_short = prepareErrorTable(MODES_SHORT_MSG_BITS, 2, 4, &bitErrorTableSize_short);
         bitErrorTable_long = prepareErrorTable(MODES_LONG_MSG_BITS, 2, 4, &bitErrorTableSize_long);
+        if (!bitErrorTable_short || !bitErrorTable_long) {
+            fprintf(stderr, "failed.\n");
+            modesChecksumCleanup();
+            return -1;
+        }
         fprintf(stderr, "done.\n");
-        break;
+        return 0;
     }
 }
 
@@ -416,6 +509,71 @@ void modesChecksumFix(uint8_t *msg, struct errorinfo *info)
 
     for (i = 0; i < info->errors; ++i)
         msg[info->bit[i] >> 3] ^= 1 << (7 - (info->bit[i] & 7));
+}
+
+// Given a 112-bit CRC syndrome and up to nweak candidate weak bit indices
+// (in the repairable range 5..111), test if flipping any pair of them
+// produces a zero syndrome. Returns 1 and populates ei_out on match, 0 otherwise.
+int modesChecksumSoftDiagnose2(uint32_t syndrome, int bitlen, const int *weak_bits, int nweak, struct errorinfo *ei_out)
+{
+    int i, j;
+
+    if (bitlen != 112 || syndrome == 0 || !weak_bits || nweak < 2 || !ei_out)
+        return 0;
+
+    for (i = 0; i < nweak; ++i) {
+        int b0 = weak_bits[i];
+        if (b0 < 5 || b0 >= 112)
+            continue;
+        for (j = i + 1; j < nweak; ++j) {
+            int b1 = weak_bits[j];
+            if (b1 < 5 || b1 >= 112 || b1 == b0)
+                continue;
+            if ((single_bit_syndrome[b0] ^ single_bit_syndrome[b1]) == syndrome) {
+                ei_out->syndrome = syndrome;
+                ei_out->errors = 2;
+                ei_out->bit[0] = (int8_t)b0;
+                ei_out->bit[1] = (int8_t)b1;
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+int modesChecksumLookup1_112(uint32_t syndrome)
+{
+    if (!syndrome)
+        return -1;
+    uint32_t idx = syn_hash_idx(syndrome, MODES_SYN1_HASH_BITS, MODES_SYN1_HASH_MASK);
+    for (;;) {
+        uint32_t k = syn1_hash_keys[idx];
+        if (k == syndrome)
+            return syn1_hash_bits[idx];
+        if (k == 0)
+            return -1;
+        idx = (idx + 1u) & MODES_SYN1_HASH_MASK;
+    }
+}
+
+int modesChecksumLookup2_112(uint32_t syndrome, int *b0_out, int *b1_out)
+{
+    if (!syndrome)
+        return 0;
+    uint32_t idx = syn_hash_idx(syndrome, MODES_SYN2_HASH_BITS, MODES_SYN2_HASH_MASK);
+    for (;;) {
+        uint32_t k = syn2_hash_keys[idx];
+        if (k == syndrome) {
+            uint16_t p = syn2_hash_pairs[idx];
+            *b0_out = (int)(p >> 8);
+            *b1_out = (int)(p & 0xffu);
+            return 1;
+        }
+        if (k == 0)
+            return 0;
+        idx = (idx + 1u) & MODES_SYN2_HASH_MASK;
+    }
 }
 
 #ifdef CRCDEBUG

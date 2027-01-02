@@ -1,7 +1,8 @@
-// Modified for dump1090-sdrplay-enhanced on 2026-12-25 (AI-assisted development, maintained by Dipfun). See README.md and LICENSE.
 // Part of dump1090, a Mode S message decoder for RTLSDR devices.
 //
 // dump1090.c: main program & miscellany
+//
+// Modifications: 2026-12-25 to 2027-01-02 by Dipfun (see CHANGELOG.md).
 //
 // Copyright (c) 2014-2016 Oliver Jowett <oliver@mutability.co.uk>
 //
@@ -53,10 +54,22 @@
 #include <rtl-sdr.h>
 
 #include <stdarg.h>
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 #ifdef SDRPLAY
+#include "sdrplay_config.h"
+#include "sdrplay_autogain.h"
 #define MAX_RSP_DEVS           16
 sdrplay_api_DeviceT devs[MAX_RSP_DEVS];
+static rsp_autogain_state_t sdrplayAutogainState;
+static rsp_ag_event_queue_t ag_event_queue;
+static rsp_ag_ack_queue_t ag_ack_queue;
+static rsp_ag_window_acc_t ag_window_acc;
+static pthread_mutex_t sdrplay_api_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int sdrplay_device_active = 0;
+static volatile int sdrplay_fatal_exit = 0;
 #endif
 static int verbose_device_search(char *s);
 
@@ -160,6 +173,16 @@ void modesInitConfig(void) {
     Modes.freq                    = MODES_DEFAULT_FREQ;
     Modes.ppm_error               = MODES_DEFAULT_PPM;
     Modes.check_crc               = 1;
+    Modes.nfix_crc                = 1;
+    Modes.fix_soft2               = 0;
+    Modes.v2_soft_quality         = V2_SOFT_QUALITY_DEFAULT;
+    Modes.soft1_guard             = 0;
+    Modes.preamble_contrast          = D8M_PREAMBLE_CONTRAST_DEFAULT;
+    Modes.preamble_contrast_adaptive = 1;
+    Modes.position_confirm            = TRACK_CONFIRM_DEFAULT;
+    Modes.debug_alt                   = 0;
+    Modes.demod_v2_select             = -1;
+    Modes.v2_arch                     = V2_ARCH_NONE;
     Modes.net_heartbeat_interval  = MODES_NET_HEARTBEAT_INTERVAL;
     Modes.net_input_raw_ports     = strdup("30001");
     Modes.net_output_raw_ports    = strdup("30002");
@@ -180,6 +203,13 @@ void modesInitConfig(void) {
     Modes.mode                    = sdrplay_api_RspDuoMode_Master; // RSPduo default
     Modes.bwMode                  = 1; // 5 MHz
     Modes.adsbMode                = 1; // for ZIF
+    Modes.adsbModeExplicit        = 0;
+    Modes.rsp_lna_state           = 0; // LNA_STATE_FOR_MAX_GAIN
+    Modes.rsp_lna_state_explicit  = 0;
+    Modes.rsp_ifgr                = MODES_RSP_INITIAL_GR;
+    Modes.rsp_ifgr_explicit       = 0;
+    Modes.rsp_gain_mode           = RSP_GAIN_MODE_AUTO;
+    Modes.rsp_gain_mode_explicit  = 0;
 #endif
 }
 //
@@ -194,26 +224,27 @@ void modesInit(void) {
     pthread_mutex_init(&Modes.exit_mutex,NULL);
     pthread_cond_init(&Modes.exit_cond,NULL);
 
-    if (Modes.oversample)
+    // Resolve 8 MHz demodulator: V2-A5 is the default at 8 MHz in V2.
+    // Explicit --demod v1 / --v2-arch none selects legacy V1 demod_8000.
+    // Explicit V1-only --weak-detect p5_iq_hybrid without --demod v2 keeps V1.
+    if (Modes.demod_v2_select < 0) {
+        if (Modes.oversample && !Modes.use_rtlsdr && !Modes.weak_detect) {
+            Modes.v2_arch = V2_ARCH_A5_SIC_RFMEM;
+        } else {
+            Modes.v2_arch = V2_ARCH_NONE;
+        }
+    } else if (Modes.demod_v2_select == 0) {
+        Modes.v2_arch = V2_ARCH_NONE;
+    } else if (Modes.v2_arch == V2_ARCH_NONE) {
+        Modes.v2_arch = V2_ARCH_A5_SIC_RFMEM;
+    }
+
+    if (Modes.v2_arch > 0) {
+        Modes.sample_rate = (Modes.v2_rate == 2400000) ? 2400000.0 : 8000000.0;
+    } else if (Modes.oversample)
         Modes.sample_rate = (Modes.use_rtlsdr) ? 2400000 : 8000000;
     else
         Modes.sample_rate = 2000000.0;
-
-    // arrays for demod_8000 if used.
-    if (Modes.sample_rate == 8000000)
-    {
-        Modes.d8m_match_ar = malloc(D8M_WIN_LEN * sizeof(int));
-        Modes.d8m_phase_ar = malloc(D8M_WIN_LEN * sizeof(int));
-        Modes.d8m_dbuf = malloc((D8M_BUF_OVERLAP + MODES_MAG_BUF_SAMPLES) * sizeof(int));
-
-        if ((Modes.d8m_match_ar==NULL) || (Modes.d8m_phase_ar==NULL) ||(Modes.d8m_dbuf==NULL))
-        {
-            fprintf(stderr, "Out of memory allocating data buffer.\n");
-            exit(1);
-        }
-
-        memset (Modes.d8m_dbuf, 0, (D8M_BUF_OVERLAP + MODES_MAG_BUF_SAMPLES) * sizeof(int));
-    }
 
     // Allocate the various buffers used by Modes
     Modes.trailing_samples = (MODES_PREAMBLE_US + MODES_LONG_MSG_BITS + 16) * 1e-6 * Modes.sample_rate;
@@ -230,10 +261,21 @@ void modesInit(void) {
             fprintf(stderr, "Out of memory allocating magnitude buffer.\n");
             exit(1);
         }
+        if (Modes.v2_arch > 0) {
+            if ( (Modes.mag_buffers[i].iq_data = calloc((size_t)(MODES_MAG_BUF_SAMPLES + Modes.trailing_samples) * 2u, sizeof(int16_t))) == NULL ) {
+                fprintf(stderr, "Out of memory allocating V2 I/Q buffer.\n");
+                exit(1);
+            }
+        } else {
+            Modes.mag_buffers[i].iq_data = NULL;
+        }
 
         Modes.mag_buffers[i].length = 0;
         Modes.mag_buffers[i].dropped = 0;
         Modes.mag_buffers[i].sampleTimestamp = 0;
+    }
+    if (Modes.v2_arch > 0) {
+        v2_init();
     }
 
     // Validate the users Lat/Lon home location inputs
@@ -285,7 +327,10 @@ void modesInit(void) {
     }
 
     // Prepare error correction tables
-    modesChecksumInit(Modes.nfix_crc);
+    if (modesChecksumInit(Modes.nfix_crc) != 0) {
+        fprintf(stderr, "Can't initialize CRC error correction tables, giving up.\n");
+        exit(1);
+    }
     icaoFilterInit();
 
     if (Modes.show_only)
@@ -301,14 +346,21 @@ void modesInit(void) {
                 Modes.input_format = INPUT_UC8;
         }
 
-        Modes.converter_function = init_converter(Modes.input_format,
-                                                  Modes.sample_rate,
-                                                  Modes.dc_filter,
-                                                  Modes.measure_noise, /* total power is interesting if we want noise */
-                                                  &Modes.converter_state);
-        if (!Modes.converter_function) {
-            fprintf(stderr, "Can't initialize sample converter, giving up.\n");
-            exit(1);
+        if (Modes.v2_arch > 0) {
+            Modes.converter_function = NULL;
+            Modes.converter_state = NULL;
+            fprintf(stderr, "Using V2 demodulator: A%d (%.1f MHz native I/Q)\n",
+                    Modes.v2_arch, Modes.sample_rate / 1e6);
+        } else {
+            Modes.converter_function = init_converter(Modes.input_format,
+                                                      Modes.sample_rate,
+                                                      Modes.dc_filter,
+                                                      Modes.measure_noise, /* total power is interesting if we want noise */
+                                                      &Modes.converter_state);
+            if (!Modes.converter_function) {
+                fprintf(stderr, "Can't initialize sample converter, giving up.\n");
+                exit(1);
+            }
         }
     }
 }
@@ -431,7 +483,9 @@ void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
 void sdrplayCallbackB(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, void *cbContext);
 void sdrplayEventCallback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner, sdrplay_api_EventParamsT *params, void *cbContext);
 
-int modesInitSDRplay(void) {
+// Track which API resources actually need unwinding on startup failure.
+enum rsp_stage { RSP_CLOSED, RSP_OPEN, RSP_SELECTED, RSP_STREAMING };
+static int modesInitSDRplay(enum rsp_stage *stage) {
 
     sdrplay_api_ErrT err;
     float ver;
@@ -473,7 +527,12 @@ int modesInitSDRplay(void) {
 #endif
 
     /* Check API version */
-    sdrplay_api_ApiVersion(&ver);
+    *stage = RSP_OPEN;
+    err = sdrplay_api_ApiVersion(&ver);
+    if (err != sdrplay_api_Success) {
+        fprintf(stderr, "dump1090: ApiVersion error (%s)\n", sdrplay_api_GetErrorString(err));
+        return 1;
+    }
     if (ver <  (float)(3.06)) {
         if(Modes.interactive) {
             Modes.interactive = 0;
@@ -572,15 +631,25 @@ int modesInitSDRplay(void) {
                 fprintf(stdout, "Device Index %d: RSP%d   - SerialNumber = %s\n", i, devs[i].hwVer, devs[i].SerNo);
         }
         fprintf(stdout, "\nEnter Device Index number [0:%d] >> ", ndevs - 1);
-        int xx = fscanf(stdin, "%d", &devIdx);
-        i = i + (xx - xx);
+        int choice = fscanf(stdin, "%u", &devIdx);
+        if (choice == EOF) {
+            // Nobody can answer when running as a service: use the first device.
+            devIdx = 0;
+            fprintf(stderr, "No keyboard input: using the first RSP (serial number %s). "
+                            "Use --rsp-device-serNo to choose another one.\n", devs[0].SerNo);
+        } else if (choice != 1) {
+            fprintf(stderr, "Missing or invalid SDRplay device index\n");
+            sdrplay_api_UnlockDeviceApi();
+            return 1;
+        }
         if (devIdx < ndevs)
         {
             chosenDev = &devs[devIdx];
         }
         else
         {
-            fprintf(stderr, "Device index %d is out of range [0:%d]\n", devIdx, ndevs - 1);
+            fprintf(stderr, "Device index %u is out of range [0:%u]\n", devIdx, ndevs - 1);
+            sdrplay_api_UnlockDeviceApi();
             return 1;
         }
 
@@ -649,6 +718,7 @@ int modesInitSDRplay(void) {
                 Modes.interactive = 0;
             }
             fprintf(stderr, "Couldn't find a RSP with serial number %s\n", Modes.device_serno);
+            sdrplay_api_UnlockDeviceApi();
             return 1;
         }
     }
@@ -662,6 +732,7 @@ int modesInitSDRplay(void) {
         return 1;
     }
 
+    *stage = RSP_SELECTED;
     err = sdrplay_api_UnlockDeviceApi();
     if (err != sdrplay_api_Success) {
         if(Modes.interactive) {
@@ -699,42 +770,77 @@ int modesInitSDRplay(void) {
 //    deviceParams->devParams->mode = 0; // Isochronous mode
 //#endif
 
+    sdrplay_config_input_t cfgIn;
+    sdrplay_config_resolved_t cfgOut;
+    int isRspDuo = (chosenDev->hwVer == SDRPLAY_RSPduo_ID);
+    int isRspDuoMasterOrSlave = isRspDuo &&
+        (chosenDev->rspDuoMode == sdrplay_api_RspDuoMode_Master ||
+         chosenDev->rspDuoMode == sdrplay_api_RspDuoMode_Slave);
+    int isRspDuoSlave = isRspDuo &&
+        ((chosenDev->rspDuoMode & sdrplay_api_RspDuoMode_Slave) != 0);
+
+    cfgIn.ifMode = Modes.ifMode;
+    cfgIn.bwMode = Modes.bwMode;
+    cfgIn.oversample = Modes.oversample;
+    cfgIn.adsbMode = Modes.adsbMode;
+    cfgIn.adsbModeExplicit = Modes.adsbModeExplicit;
+    cfgIn.isRspDuo = isRspDuo;
+    cfgIn.isRspDuoMasterOrSlave = isRspDuoMasterOrSlave;
+    cfgIn.isRspDuoSlave = isRspDuoSlave;
+    cfgIn.fsHz = isRspDuoSlave ? chosenDev->rspDuoSampleFreq : 8.0 * 1e6;
+
+    if (sdrplay_resolve_config(&cfgIn, &cfgOut) != 0) {
+        if (Modes.interactive) {
+            Modes.interactive = 0;
+        }
+        if (isRspDuoSlave && chosenDev->rspDuoSampleFreq != 8000000.0) {
+            fprintf(stderr, "\nError: RSPduo Master tuner in use and is not running in ADS-B compatible mode.\nSet the Master tuner to ADS-B compatible mode and restart dump1090\n\n");
+        } else {
+            fprintf(stderr, "dump1090: incompatible SDRplay config: %s\n", cfgOut.error);
+        }
+        return 1;
+    }
+
+    Modes.ifMode = cfgOut.ifMode;
+    Modes.bwMode = cfgOut.bwMode;
+    Modes.adsbMode = cfgOut.adsbMode;
+
     sdrplay_api_If_kHzT ifType = (Modes.ifMode == 0) ? sdrplay_api_IF_Zero : sdrplay_api_IF_2_048;
     sdrplay_api_Bw_MHzT bwType = (Modes.bwMode == 0) ? sdrplay_api_BW_1_536 : sdrplay_api_BW_5_000;
-
-
-    if (chosenDev->hwVer == SDRPLAY_RSPduo_ID) {
-        if (chosenDev->rspDuoMode == sdrplay_api_RspDuoMode_Master || chosenDev->rspDuoMode == sdrplay_api_RspDuoMode_Slave) {
-            Modes.ifMode = 1;
-            if (Modes.oversample) {
-                Modes.adsbMode = 2;
-            }
-            else
-            {
-                Modes.adsbMode = 0;
-            }
-            ifType = sdrplay_api_IF_2_048;
-            bwType = sdrplay_api_BW_5_000;
-        }
-        else
-        {
-            Modes.ifMode = 0;
-            Modes.adsbMode = 1;
-            ifType = sdrplay_api_IF_Zero;
-            bwType = sdrplay_api_BW_5_000;
-        }
-    }
 
     chParams->tunerParams.ifType = ifType;
     chParams->tunerParams.bwType = bwType;
 
     chParams->tunerParams.rfFreq.rfHz = 1090.0 * 1e6;
 
+    sdrplay_gain_input_t gainIn;
+    sdrplay_gain_resolved_t gainOut;
+    gainIn.hwVer = chosenDev->hwVer;
+    gainIn.lnaState = Modes.rsp_lna_state;
+    gainIn.lnaStateExplicit = Modes.rsp_lna_state_explicit;
+    gainIn.ifgr = Modes.rsp_ifgr_explicit ? Modes.rsp_ifgr : Modes.gr;
+    gainIn.ifgrExplicit = Modes.rsp_ifgr_explicit;
+    gainIn.gainMode = Modes.rsp_gain_mode;
+    gainIn.gainModeExplicit = Modes.rsp_gain_mode_explicit;
+
+    if (sdrplay_resolve_gain(&gainIn, &gainOut) != 0) {
+        if (Modes.interactive) {
+            Modes.interactive = 0;
+        }
+        fprintf(stderr, "dump1090: invalid SDRplay gain config: %s\n", gainOut.error);
+        return 1;
+    }
+
+    Modes.rsp_lna_state = gainOut.lnaState;
+    Modes.rsp_ifgr = gainOut.ifgr;
+    Modes.gr = gainOut.ifgr;
+    Modes.rsp_gain_mode = gainOut.gainMode;
+
     if (chosenDev->hwVer != SDRPLAY_RSP1_ID) {
         chParams->tunerParams.gain.minGr = sdrplay_api_EXTENDED_MIN_GR;
     }
-    chParams->tunerParams.gain.gRdB = Modes.gr;
-    chParams->tunerParams.gain.LNAstate = LNA_STATE_FOR_MAX_GAIN;
+    chParams->tunerParams.gain.gRdB = gainOut.ifgr;
+    chParams->tunerParams.gain.LNAstate = (unsigned char)gainOut.lnaState;
 
     chParams->ctrlParams.agc.enable = 0;
 
@@ -742,18 +848,8 @@ int modesInitSDRplay(void) {
     chParams->tunerParams.dcOffsetTuner.speedUp = 0;
     chParams->tunerParams.dcOffsetTuner.trackTime = 63;
 
-    if((chosenDev->hwVer != SDRPLAY_RSPduo_ID) || (chosenDev->rspDuoMode != sdrplay_api_RspDuoMode_Slave)) {
-        deviceParams->devParams->fsFreq.fsHz = 8.0 * 1e6;
-    }
-
-    if((chosenDev->hwVer == SDRPLAY_RSPduo_ID) && (chosenDev->rspDuoMode & sdrplay_api_RspDuoMode_Slave)) {
-        if(chosenDev->rspDuoSampleFreq != 8000000.0) {
-            if(Modes.interactive) {
-                Modes.interactive = 0;
-            }
-            fprintf(stderr, "\nError: RSPduo Master tuner in use and is not running in ADS-B compatible mode.\nSet the Master tuner to ADS-B compatible mode and restart dump1090\n\n");
-            return 1;
-        }
+    if (!isRspDuoSlave && deviceParams->devParams != NULL) {
+        deviceParams->devParams->fsFreq.fsHz = cfgOut.fsHz;
     }
 
     if (chosenDev->hwVer == SDRPLAY_RSP1A_ID
@@ -762,8 +858,10 @@ int modesInitSDRplay(void) {
 #endif
     ) {
         chParams->rsp1aTunerParams.biasTEnable = Modes.enable_biasT;
-        deviceParams->devParams->rsp1aParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
-        deviceParams->devParams->rsp1aParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
+        if (deviceParams->devParams != NULL) {
+            deviceParams->devParams->rsp1aParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
+            deviceParams->devParams->rsp1aParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
+        }
     }
     else if (chosenDev->hwVer == SDRPLAY_RSP2_ID) {
         chParams->rsp2TunerParams.biasTEnable = Modes.enable_biasT;
@@ -776,10 +874,12 @@ int modesInitSDRplay(void) {
         || chosenDev->hwVer == SDRPLAY_RSPdxR2_ID
 #endif
     ) {
-        deviceParams->devParams->rspDxParams.biasTEnable = Modes.enable_biasT;
-        deviceParams->devParams->rspDxParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
-        deviceParams->devParams->rspDxParams.antennaSel = Modes.Dxantenna_port;
-        deviceParams->devParams->rspDxParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
+        if (deviceParams->devParams != NULL) {
+            deviceParams->devParams->rspDxParams.biasTEnable = Modes.enable_biasT;
+            deviceParams->devParams->rspDxParams.rfNotchEnable = (1 - Modes.disableBroadcastNotch);
+            deviceParams->devParams->rspDxParams.antennaSel = Modes.Dxantenna_port;
+            deviceParams->devParams->rspDxParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
+        }
     }
     else if (chosenDev->hwVer == SDRPLAY_RSPduo_ID) {
         chParams->rspDuoTunerParams.biasTEnable = Modes.enable_biasT;
@@ -787,27 +887,39 @@ int modesInitSDRplay(void) {
         chParams->rspDuoTunerParams.rfDabNotchEnable = (1 - Modes.disableDabNotch);
     }
 
-    switch (Modes.adsbMode) {
-        case 0: chParams->ctrlParams.adsbMode = sdrplay_api_ADSB_DECIMATION; break;
-        case 1: chParams->ctrlParams.adsbMode = sdrplay_api_ADSB_NO_DECIMATION_LOWPASS; break;
-        case 2: chParams->ctrlParams.adsbMode = sdrplay_api_ADSB_NO_DECIMATION_BANDPASS_2MHZ; break;
-        case 3: chParams->ctrlParams.adsbMode = sdrplay_api_ADSB_NO_DECIMATION_BANDPASS_3MHZ; break;
+    chParams->ctrlParams.adsbMode = (sdrplay_api_AdsbModeT)Modes.adsbMode;
+
+    if (cfgOut.decimationEnable) {
+        chParams->ctrlParams.decimation.enable = 1;
+        chParams->ctrlParams.decimation.decimationFactor = (unsigned char)cfgOut.decimationFactor;
     }
 
-    if (Modes.ifMode == 0)
-    {
-        if (Modes.oversample == 0) {
-            chParams->ctrlParams.decimation.enable = 1;
-            chParams->ctrlParams.decimation.decimationFactor = 4;
+    pthread_mutex_lock(&sdrplay_api_mutex);
+    __atomic_store_n(&sdrplay_device_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sdrplay_fatal_exit, 0, __ATOMIC_RELEASE);
+    rsp_ag_eq_init(&ag_event_queue);
+    rsp_ag_ackq_init(&ag_ack_queue);
+    rsp_ag_win_init(&ag_window_acc);
+    if (Modes.rsp_gain_mode == RSP_GAIN_MODE_AUTO_DYNAMIC) {
+        uint64_t init_ms = 0ULL;
+        int clk_ok = (rsp_monotonic_ms_checked(&init_ms) == 0);
+        rsp_autogain_init(&sdrplayAutogainState, NULL,
+                          chParams->tunerParams.gain.gRdB,
+                          (int)chParams->tunerParams.gain.LNAstate,
+                          init_ms);
+        if (!clk_ok) {
+            sdrplayAutogainState.clock_ok = 0;
+            sdrplayAutogainState.clock_error_logged = 1;
+            log_with_timestamp("SDRplay auto-dynamic: CLOCK_MONOTONIC unavailable at init; gain recovery disabled");
         }
-        else
-        {
-            chParams->ctrlParams.adsbMode = sdrplay_api_ADSB_DECIMATION;
-        }
+    } else {
+        sdrplayAutogainState.initialized = 0;
     }
 
     err = sdrplay_api_Init(chosenDev->dev, &cbFns, NULL);
     if (err) {
+        sdrplayAutogainState.initialized = 0;
+        pthread_mutex_unlock(&sdrplay_api_mutex);
         if(Modes.interactive) {
             Modes.interactive = 0;
         }
@@ -815,18 +927,49 @@ int modesInitSDRplay(void) {
             fprintf(stderr, "\ndump1090 run as a slave will only begin to receive data when the master\nstream is running. Please start the master stream (e.g. press PLAY in SDRuno)\nand then restart dump1090.\n\n");
             return 1;
         }
-        fprintf(stderr, "dump1090: Init error (%s)\n", sdrplay_api_GetErrorString(err));
+        fprintf(stderr, "dump1090: Init error %d (%s) [ifMode=%d bwMode=%d adsbMode=%d explicit=%d]\n",
+                (int)err, sdrplay_api_GetErrorString(err),
+                Modes.ifMode, Modes.bwMode, Modes.adsbMode, Modes.adsbModeExplicit);
         return 1;
     }
 
+    *stage = RSP_STREAMING;
     chParams->tunerParams.rfFreq.rfHz = 1090.0 * 1e6;
     err = sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Frf, sdrplay_api_Update_Ext1_None);
     if (err != sdrplay_api_Success) {
+        sdrplayAutogainState.initialized = 0;
+        pthread_mutex_unlock(&sdrplay_api_mutex);
         if(Modes.interactive) {
             Modes.interactive = 0;
         }
-        fprintf(stderr, "dump1090: Frf update error (%s)\n", sdrplay_api_GetErrorString(err));
+        fprintf(stderr, "dump1090: Frf update error %d (%s)\n", (int)err, sdrplay_api_GetErrorString(err));
         return 1;
+    }
+
+    if (Modes.rsp_lna_state_explicit || Modes.rsp_ifgr_explicit) {
+        err = sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
+        if (err != sdrplay_api_Success) {
+            sdrplayAutogainState.initialized = 0;
+            pthread_mutex_unlock(&sdrplay_api_mutex);
+            if (Modes.interactive) {
+                Modes.interactive = 0;
+            }
+            fprintf(stderr, "dump1090: Gr/LNAstate update error %d (%s) [LNAstate=%d gRdB=%d]\n",
+                    (int)err, sdrplay_api_GetErrorString(err),
+                    (int)chParams->tunerParams.gain.LNAstate,
+                    (int)chParams->tunerParams.gain.gRdB);
+            return 1;
+        }
+    }
+
+    __atomic_store_n(&sdrplay_device_active, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&sdrplay_api_mutex);
+
+    {
+        char cfgLog[256];
+        sdrplay_format_config_log(cfgLog, sizeof(cfgLog), chosenDev, deviceParams, chParams,
+                                  Modes.adsbModeExplicit, Modes.rsp_gain_mode);
+        log_with_timestamp("%s", cfgLog);
     }
 
     return 0;
@@ -921,20 +1064,41 @@ void rtlsdrCallback(unsigned char *buf, uint32_t len, void *ctx) {
     outbuf->sysTimestamp.tv_nsec -= block_duration;
     normalize_timespec(&outbuf->sysTimestamp);
 
-    // Copy trailing data from last block (or reset if not valid)
-    if (outbuf->dropped == 0 && lastbuf->length >= Modes.trailing_samples) {
-        memcpy(outbuf->data, lastbuf->data + lastbuf->length - Modes.trailing_samples, Modes.trailing_samples * sizeof(uint16_t));
-    } else {
-        memset(outbuf->data, 0, Modes.trailing_samples * sizeof(uint16_t));
+    // Data starts after the prefix, so the final prefix-sized slice starts at length.
+    if (outbuf->dropped || outbuf->discontinuous) {
+        if (Modes.v2_arch > 0)
+            v2_reset_dc();
+        else
+            reset_converter(Modes.converter_state);
     }
+    if (Modes.v2_arch > 0) {
+        if (!outbuf->dropped && !outbuf->discontinuous && lastbuf->length >= Modes.trailing_samples) {
+            memcpy(outbuf->iq_data, lastbuf->iq_data + (size_t)lastbuf->length * 2u,
+                   (size_t)Modes.trailing_samples * 2u * sizeof(int16_t));
+        } else {
+            memset(outbuf->iq_data, 0, (size_t)Modes.trailing_samples * 2u * sizeof(int16_t));
+        }
 
-    // Convert the new data
-    outbuf->length = slen;
-    convert_samples(buf, &outbuf->data[Modes.trailing_samples], slen, &outbuf->total_power);
+        // Convert the new data (DC-removed interleaved I/Q)
+        outbuf->length = slen;
+        v2_convert_sc16_iq(buf, &outbuf->iq_data[(size_t)Modes.trailing_samples * 2u],
+                           slen, Modes.input_format, &outbuf->total_power);
+    } else {
+        if (!outbuf->dropped && !outbuf->discontinuous && lastbuf->length >= Modes.trailing_samples) {
+            memcpy(outbuf->data, lastbuf->data + lastbuf->length, Modes.trailing_samples * sizeof(uint16_t));
+        } else {
+            memset(outbuf->data, 0, Modes.trailing_samples * sizeof(uint16_t));
+        }
+
+        // Convert the new data
+        outbuf->length = slen;
+        convert_samples(buf, &outbuf->data[Modes.trailing_samples], slen, &outbuf->total_power);
+    }
 
     // Push the new data to the demodulation thread
     pthread_mutex_lock(&Modes.data_mutex);
 
+    Modes.mag_buffers[next_free_buffer].discontinuous = 0;
     Modes.mag_buffers[next_free_buffer].dropped = 0;
     Modes.mag_buffers[next_free_buffer].length = 0;  // just in case
     Modes.first_free_buffer = next_free_buffer;
@@ -997,9 +1161,16 @@ void readDataFromFile(void) {
         // Compute the sample timestamp and system timestamp for the start of the block
         outbuf->sampleTimestamp = lastbuf->sampleTimestamp + 12e6 * lastbuf->length / Modes.sample_rate;
 
-        // Copy trailing data from last block (or reset if not valid)
-        if (lastbuf->length >= Modes.trailing_samples) {
-            memcpy(outbuf->data, lastbuf->data + lastbuf->length - Modes.trailing_samples, Modes.trailing_samples * sizeof(uint16_t));
+        // Data starts after the prefix, so the final prefix-sized slice starts at length.
+        if (Modes.v2_arch > 0) {
+            if (lastbuf->length >= Modes.trailing_samples) {
+                memcpy(outbuf->iq_data, lastbuf->iq_data + (size_t)lastbuf->length * 2u,
+                       (size_t)Modes.trailing_samples * 2u * sizeof(int16_t));
+            } else {
+                memset(outbuf->iq_data, 0, (size_t)Modes.trailing_samples * 2u * sizeof(int16_t));
+            }
+        } else if (lastbuf->length >= Modes.trailing_samples) {
+            memcpy(outbuf->data, lastbuf->data + lastbuf->length, Modes.trailing_samples * sizeof(uint16_t));
         } else {
             memset(outbuf->data, 0, Modes.trailing_samples * sizeof(uint16_t));
         }
@@ -1007,23 +1178,76 @@ void readDataFromFile(void) {
         // Get the system time for the start of this block
         clock_gettime(CLOCK_REALTIME, &outbuf->sysTimestamp);
 
+        size_t total_read = 0;
         toread = MODES_MAG_BUF_SAMPLES * bytes_per_sample;
         r = readbuf;
-        while (toread) {
-            nread = read(Modes.fd, r, toread);
-            if (nread <= 0) {
-                // Done.
+        while (toread && !Modes.exit) {
+#ifndef _WIN32
+            struct pollfd pfd;
+            int pret;
+            pfd.fd = Modes.fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            pret = poll(&pfd, 1, 100);
+            if (pret == 0) {
+                continue; // Timeout: re-check Modes.exit
+            }
+            if (pret < 0) {
+                if (errno == EINTR)
+                    continue;
+                fprintf(stderr, "Error waiting for input data: %s\n", strerror(errno));
+                Modes.input_error = 1;
                 eof = 1;
                 break;
             }
-            r += nread;
+#endif
+            nread = read(Modes.fd, r, toread);
+            if (nread == 0) {
+                // Clean EOF.
+                eof = 1;
+                break;
+            }
+            if (nread < 0) {
+                if (errno == EINTR)
+                    continue;
+                fprintf(stderr, "Error reading input data: %s\n", strerror(errno));
+                Modes.input_error = 1;
+                eof = 1;
+                break;
+            }
+            r = (char *)r + nread;
             toread -= nread;
+            total_read += (size_t)nread;
         }
 
-        slen = outbuf->length = MODES_MAG_BUF_SAMPLES - toread/bytes_per_sample;
+        if (total_read == 0 && (Modes.exit || eof)) {
+            pthread_mutex_lock(&Modes.data_mutex);
+            break;
+        }
+
+        if (total_read % bytes_per_sample != 0) {
+            size_t remainder = total_read % bytes_per_sample;
+            fprintf(stderr,
+                    "Warning: truncated input: %zu trailing byte(s) ignored (expected multiple of %u bytes per sample).\n",
+                    remainder, bytes_per_sample);
+            if (!Modes.exit) {
+                Modes.input_error = 1;
+            }
+        }
+
+        slen = outbuf->length = (unsigned)(total_read / bytes_per_sample);
+        if (slen == 0) {
+            pthread_mutex_lock(&Modes.data_mutex);
+            break;
+        }
 
         // Convert the new data
-        convert_samples(readbuf, &outbuf->data[Modes.trailing_samples], slen, &outbuf->total_power);
+        if (Modes.v2_arch > 0) {
+            v2_convert_sc16_iq(readbuf, &outbuf->iq_data[(size_t)Modes.trailing_samples * 2u],
+                               slen, Modes.input_format, &outbuf->total_power);
+        } else {
+            convert_samples(readbuf, &outbuf->data[Modes.trailing_samples], slen, &outbuf->total_power);
+        }
 
         if (Modes.throttle) {
             // Wait until we are allowed to release this buffer to the main thread
@@ -1045,6 +1269,43 @@ void readDataFromFile(void) {
     }
 
     free(readbuf);
+
+    // The 8 MHz / V2 scan defers the final overlap to the next block. At clean EOF
+    // publish it once without charging any synthetic samples to the receiver.
+    if (eof && !Modes.input_error && (Modes.sample_rate == 8000000 || Modes.v2_arch > 0)) {
+        unsigned next = (Modes.first_free_buffer + 1) % MODES_MAG_BUFFERS;
+        while (!Modes.exit && next == Modes.first_filled_buffer)
+            pthread_cond_wait(&Modes.data_cond, &Modes.data_mutex);
+        struct mag_buf *last = &Modes.mag_buffers[(Modes.first_free_buffer + MODES_MAG_BUFFERS - 1) % MODES_MAG_BUFFERS];
+        if (!Modes.exit && last->length) {
+            struct mag_buf *tail = &Modes.mag_buffers[Modes.first_free_buffer];
+            unsigned t = Modes.trailing_samples;
+            if (Modes.v2_arch > 0) {
+                // A short final block already includes its own previous overlap.
+                memcpy(tail->iq_data, last->iq_data + (size_t)last->length * 2u, (size_t)t * 2u * sizeof(int16_t));
+                // Long speculative reads for short frames need initialized guard space.
+                memset(tail->iq_data + (size_t)t * 2u, 0, (size_t)t * 2u * sizeof(int16_t));
+            } else {
+                // A short final block already includes its own previous overlap.
+                memcpy(tail->data, last->data + last->length, t * sizeof(uint16_t));
+                // Long speculative reads for short frames need initialized guard space.
+                memset(tail->data + t, 0, t * sizeof(uint16_t));
+                if (Modes.iq_bandmatch_active)
+                    tail->data[t] = flush_iq_bandmatch(Modes.converter_state);
+            }
+            tail->length = 0;
+            tail->dropped = 0;
+            tail->discontinuous = 0;
+            tail->total_power = 0;
+            tail->end_of_input = 1;
+            tail->sampleTimestamp = last->sampleTimestamp + (uint64_t)(12e6 * last->length / Modes.sample_rate);
+            tail->sysTimestamp = last->sysTimestamp;
+            tail->sysTimestamp.tv_nsec += (long)(last->length * 1e9 / Modes.sample_rate);
+            normalize_timespec(&tail->sysTimestamp);
+            Modes.first_free_buffer = next;
+            pthread_cond_signal(&Modes.data_cond);
+        }
+    }
 
     // Wait for the main thread to consume all data
     while (!Modes.exit && Modes.first_filled_buffer != Modes.first_free_buffer)
@@ -1078,10 +1339,14 @@ void sdrplayEventCallback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT t
 //            fprintf(stderr, "sdrplay_api_EventCb: %s, tuner=%s gRdB=%d lnaGRdB=%d systemGain=%.2f\n", "sdrplay_api_GainChange", (tuner == sdrplay_api_Tuner_A)? "sdrplay_api_Tuner_A": "sdrplay_api_Tuner_B", params->gainParams.gRdB, params->gainParams.lnaGRdB, params->gainParams.currGain);
             break;
         case sdrplay_api_PowerOverloadChange:
-//            fprintf(stderr, "sdrplay_api_PowerOverloadChange: %s, tuner=%s powerOverloadChangeType=%s\n", "sdrplay_api_AgcEvent", (tuner == sdrplay_api_Tuner_A)? "sdrplay_api_Tuner_A": "sdrplay_api_Tuner_B", (params->powerOverloadParams.powerOverloadChangeType == sdrplay_api_Overload_Detected)? "sdrplay_api_Overload_Detected": "sdrplay_api_Overload_Corrected");
-            if ((err = sdrplay_api_Update(chosenDev->dev, tuner, sdrplay_api_Update_Ctrl_OverloadMsgAck, sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
-            {
-//                fprintf(stderr, "sdrplay_api_Update sdrplay_api_Update_Ctrl_OverloadMsgAck failed %s\n", sdrplay_api_GetErrorString(err));
+            if (Modes.rsp_gain_mode == RSP_GAIN_MODE_AUTO_DYNAMIC) {
+                int is_detected = (params->powerOverloadParams.powerOverloadChangeType == sdrplay_api_Overload_Detected) ? 1 : 0;
+                rsp_ag_eq_push(&ag_event_queue, (int)tuner, is_detected);
+            } else {
+                if ((err = sdrplay_api_Update(chosenDev->dev, tuner, sdrplay_api_Update_Ctrl_OverloadMsgAck, sdrplay_api_Update_Ext1_None)) != sdrplay_api_Success)
+                {
+//                    fprintf(stderr, "sdrplay_api_Update sdrplay_api_Update_Ctrl_OverloadMsgAck failed %s\n", sdrplay_api_GetErrorString(err));
+                }
             }
             break;
         case sdrplay_api_RspDuoModeChange:
@@ -1104,14 +1369,10 @@ void sdrplayEventCallback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT t
             }
             else if (params->rspDuoModeParams.modeChangeType == sdrplay_api_MasterDllDisappeared)
             {
-                if (Modes.interactive) {
-                    Modes.interactive = 0;
-                }
-                sdrplay_api_Uninit(chosenDev->dev);
-                sdrplay_api_ReleaseDevice(chosenDev);
-                sdrplay_api_Close();
-                fprintf(stderr, "\nThe master stream no longer exists, which means that this slave stream has been\nstopped and the slave application will need to be closed before the stream can\nbe restarted. This has probably occurred because the master application has\neither been closed or has crashed. Please always ensure that the slave\napplication is closed before closing down or killing the master application.\n\nThis application will now exit\n");
-                exit(1);
+                Modes.input_error = 1;
+                __atomic_store_n(&sdrplay_fatal_exit, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&sdrplay_device_active, 0, __ATOMIC_RELEASE);
+                Modes.exit = 1;
             }
             else if (params->rspDuoModeParams.modeChangeType == sdrplay_api_SlaveDllDisappeared)
             {
@@ -1119,7 +1380,11 @@ void sdrplayEventCallback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT t
             }
             break;
         case sdrplay_api_DeviceRemoved:
-//            fprintf(stderr, "sdrplay_api_EventCb: %s\n", "sdrplay_api_DeviceRemoved");
+        case sdrplay_api_DeviceFailure:
+            __atomic_store_n(&sdrplay_device_active, 0, __ATOMIC_RELEASE);
+            Modes.input_error = 1;
+            Modes.exit = 1;
+            fprintf(stderr, "SDRplay input lost (event %d)\n", (int)eventId);
             break;
         default:
 //            fprintf(stderr, "sdrplay_api_EventCb: %d, unknown event\n", eventId);
@@ -1130,8 +1395,18 @@ void sdrplayEventCallback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT t
 void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, void *cbContext)
 {
     MODES_NOTUSED(params);
-    MODES_NOTUSED(reset);
     MODES_NOTUSED(cbContext);
+
+    // Never combine the partial block before a device reset with the new stream.
+    if (reset) {
+        unsigned partial = Modes.data_index & (MODES_RSP_BUF_SIZE - 1);
+        Modes.data_index -= partial;
+        struct mag_buf *next = &Modes.mag_buffers[Modes.first_free_buffer];
+        next->dropped += partial / 2;
+        next->discontinuous = 1;
+    }
+    if (!numSamples)
+        return;
 
     int i, count1, count2, new_buf_flag;
     int sig_i, sig_q, max_sig;
@@ -1163,6 +1438,8 @@ void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
     
     input_index = 0;
     max_sig = 0;
+    int autogain_dynamic = (Modes.rsp_gain_mode == RSP_GAIN_MODE_AUTO_DYNAMIC);
+    uint64_t local_sat = 0;
 
     for (i = (count1 >> 1) - 1; i >= 0; i--)
     {
@@ -1174,7 +1451,14 @@ void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
         if(dptr != NULL)
             dptr[data_index++] = sig_q;
 
-        if (sig_i > max_sig) max_sig = sig_i;
+        if (autogain_dynamic) {
+            int64_t mag_sq = (int64_t)sig_i * (int64_t)sig_i + (int64_t)sig_q * (int64_t)sig_q;
+            if (mag_sq >= RSP_AUTOGAIN_SAT_MAG_SQ_THRESH) {
+                local_sat++;
+            }
+        } else if (sig_i > max_sig) {
+            max_sig = sig_i;
+        }
     }
 
     /* apply slowly decaying filter to max signal value */
@@ -1190,16 +1474,18 @@ void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
     {
         data_index = 0;  // pointer back to start of buffer */
 
-        /* adjust gain if required */
-        if (max_sig > RSP_MAX_GAIN_THRESH) {
-            chParams->tunerParams.gain.gRdB += 1;
-            if (chParams->tunerParams.gain.gRdB > 59) chParams->tunerParams.gain.gRdB = 59;
-            sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
-        }
-        if (max_sig < RSP_MIN_GAIN_THRESH) {
-            chParams->tunerParams.gain.gRdB -= 1;
-            if (chParams->tunerParams.gain.gRdB < 0) chParams->tunerParams.gain.gRdB = 0;
-            sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
+        /* adjust gain if required (disabled in manual and auto-dynamic modes) */
+        if (Modes.rsp_gain_mode == RSP_GAIN_MODE_AUTO) {
+            if (max_sig > RSP_MAX_GAIN_THRESH) {
+                chParams->tunerParams.gain.gRdB += 1;
+                if (chParams->tunerParams.gain.gRdB > RSP_IFGR_MAX) chParams->tunerParams.gain.gRdB = RSP_IFGR_MAX;
+                sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
+            }
+            if (max_sig < RSP_MIN_GAIN_THRESH) {
+                chParams->tunerParams.gain.gRdB -= 1;
+                if (chParams->tunerParams.gain.gRdB < 0) chParams->tunerParams.gain.gRdB = 0;
+                sdrplay_api_Update(chosenDev->dev, chosenDev->tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
+            }
         }
     }
 
@@ -1212,6 +1498,17 @@ void sdrplayCallbackA(short *xi, short *xq, sdrplay_api_StreamCbParamsT *params,
 
         sig_q = xq[input_index++];
         dptr[data_index++] = sig_q;
+
+        if (autogain_dynamic) {
+            int64_t mag_sq = (int64_t)sig_i * (int64_t)sig_i + (int64_t)sig_q * (int64_t)sig_q;
+            if (mag_sq >= RSP_AUTOGAIN_SAT_MAG_SQ_THRESH) {
+                local_sat++;
+            }
+        }
+    }
+
+    if (autogain_dynamic && numSamples > 0) {
+        rsp_ag_win_add(&ag_window_acc, numSamples, (uint32_t)local_sat);
     }
 
     /* send buffer downstream if enough available */
@@ -1290,12 +1587,17 @@ void *readerThreadEntryPoint(void *arg) {
         else // use_sdrplay
         {
             sdrplay_api_ErrT err;
-            if (modesInitSDRplay() == 0)
+            enum rsp_stage stage = RSP_CLOSED;
+            if (modesInitSDRplay(&stage) == 0)
             {
                 while (!Modes.exit)
                 {
                     usleep(100000);
                 }
+
+                pthread_mutex_lock(&sdrplay_api_mutex);
+                __atomic_store_n(&sdrplay_device_active, 0, __ATOMIC_RELEASE);
+                sdrplayAutogainState.initialized = 0;
 
                 if (chosenDev != NULL)
                 {
@@ -1322,27 +1624,38 @@ void *readerThreadEntryPoint(void *arg) {
                     }
                     fprintf(stderr, "sdrplay_api_Close error: %s\n", sdrplay_api_GetErrorString(err));
                 }
-            }
-            else
-            {
-                if (chosenDev != NULL)
-                {
-                    err = sdrplay_api_ReleaseDevice(chosenDev);
-                    if (err != sdrplay_api_Success) {
-                        if (Modes.interactive) {
-                            Modes.interactive = 0;
-                        }
-                        fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
-                    }
-                    chosenDev = NULL;
-                }
-                err = sdrplay_api_Close();
-                if (err != sdrplay_api_Success) {
+                pthread_mutex_unlock(&sdrplay_api_mutex);
+                if (__atomic_load_n(&sdrplay_fatal_exit, __ATOMIC_ACQUIRE)) {
                     if (Modes.interactive) {
                         Modes.interactive = 0;
                     }
-                    fprintf(stderr, "sdrplay_api_Close error: %s\n", sdrplay_api_GetErrorString(err));
+                    fprintf(stderr, "\nThe master stream no longer exists, which means that this slave stream has been\nstopped and the slave application will need to be closed before the stream can\nbe restarted. This has probably occurred because the master application has\neither been closed or has crashed. Please always ensure that the slave\napplication is closed before closing down or killing the master application.\n\nThis application will now exit\n");
                 }
+            }
+            else
+            {
+                Modes.input_error = 1;
+                pthread_mutex_lock(&sdrplay_api_mutex);
+                __atomic_store_n(&sdrplay_device_active, 0, __ATOMIC_RELEASE);
+                sdrplayAutogainState.initialized = 0;
+
+                if (stage == RSP_STREAMING) {
+                    err = sdrplay_api_Uninit(chosenDev->dev);
+                    if (err != sdrplay_api_Success)
+                        fprintf(stderr, "sdrplay_api_Uninit error: %s\n", sdrplay_api_GetErrorString(err));
+                }
+                if (stage >= RSP_SELECTED) {
+                    err = sdrplay_api_ReleaseDevice(chosenDev);
+                    if (err != sdrplay_api_Success)
+                        fprintf(stderr, "sdrplay_api_ReleaseDevice error: %s\n", sdrplay_api_GetErrorString(err));
+                }
+                chosenDev = NULL;
+                if (stage >= RSP_OPEN) {
+                    err = sdrplay_api_Close();
+                    if (err != sdrplay_api_Success)
+                        fprintf(stderr, "sdrplay_api_Close error: %s\n", sdrplay_api_GetErrorString(err));
+                }
+                pthread_mutex_unlock(&sdrplay_api_mutex);
             }
         }
 #endif
@@ -1393,6 +1706,34 @@ void showHelp(void) {
 "-------------------------------------------------------------------------------\n"
 "| dump1090 ModeS Receiver     %45s |\n"
 "-------------------------------------------------------------------------------\n"
+#ifdef SDRPLAY
+"--dev-sdrplay              Use an SDRplay RSP receiver instead of an RTL-SDR\n"
+#endif
+"--oversample               Use the 2.4MHz(RTL) / 8MHz(RSP) demodulator (recommended)\n"
+"--interactive              Show a live aircraft table in the terminal\n"
+"--net                      Enable the web map and the network outputs\n"
+"--net-http-port <port>     Web map port (default: 8080)\n"
+"--net-send-all             Also send repaired messages that could not be confirmed (default: keep them local)\n"
+"--lat <latitude>           Antenna latitude, to centre the map and show distances (optional)\n"
+"--lon <longitude>          Antenna longitude (optional)\n"
+#ifdef SDRPLAY
+"--rsp2-antenna-portA       Select Antenna Port A on RSP2 (default Antenna Port B)\n"
+"--rspdx-antenna-portA      Select Antenna Port A on RSPdx (default Antenna Port B)\n"
+"--rspduo-tuner1            Select Tuner 1 on RSPduo (default Tuner 2 if Master or Single Tuner)\n"
+"--enable-biasT             Power an antenna amplifier through the antenna cable\n"
+#endif
+"--quiet                    Disable output to stdout. Use for daemon applications\n"
+"--help                     Show this help\n"
+"--help-all                 Show every option, including advanced and testing ones\n",
+MODES_DUMP1090_VARIANT " " MODES_DUMP1090_VERSION
+    );
+}
+
+void showHelpAll(void) {
+    printf(
+"-------------------------------------------------------------------------------\n"
+"| dump1090 ModeS Receiver     %45s |\n"
+"-------------------------------------------------------------------------------\n"
 "--device-index <index>     Select RTL device (default: 0)\n"
 #ifdef SDRPLAY
 "--dev-sdrplay              use RSP device instead of RTL device (default: RTL).\n"
@@ -1403,7 +1744,7 @@ void showHelp(void) {
 "--enable-agc               Enable the Automatic Gain Control (default: RTL:off, RSP:on)\n"
 "--freq <hz>                Set frequency (default: 1090 Mhz)\n"
 "--ifile <filename>         Read data from file (use '-' for stdin)\n"
-"--iformat <format>         Sample format for --ifile: UC8 (default), SC16, SC16int, or SC16Q11\n"
+"--iformat <format>         Sample format for --ifile: UC8 (default), SC16, or SC16Q11\n"
 "--throttle                 When reading from a file, play back in realtime, not at max speed\n"
 "--interactive              Interactive mode refreshing data on screen. Implies --throttle\n"
 "--interactive-rows <num>   Max number of rows in interactive mode (default: 15)\n"
@@ -1424,15 +1765,13 @@ void showHelp(void) {
 "--net-ro-interval <rate>   TCP output memory flush rate in seconds (default: 0)\n"
 "--net-heartbeat <rate>     TCP heartbeat rate in seconds (default: 60 sec; 0 to disable)\n"
 "--net-buffer <n>           TCP buffer size 64Kb * (2^n) (default: n=0, 64Kb)\n"
-"--net-verbatim             Do not apply CRC corrections to messages we forward; send unchanged\n"
+"--net-send-all             Also send repaired messages that could not be confirmed (default: keep them local)\n"
 "--forward-mlat             Allow forwarding of received mlat results to output ports\n"
 "--lat <latitude>           Reference/receiver latitude for surface posn (opt)\n"
 "--lon <longitude>          Reference/receiver longitude for surface posn (opt)\n"
 "--max-range <distance>     Absolute maximum range for position decoding (in nm, default: 300)\n"
-"--fix                      Enable single-bits error correction using CRC\n"
-"--no-fix                   Disable single-bits error correction using CRC\n"
-"--no-crc-check             Disable messages with broken CRC (discouraged)\n"
-"--phase-enhance            Enable phase enhancement\n"
+"--fix                      Enable 1-bit CRC error correction only (default)\n"
+"--no-fix                   Disable CRC error correction (clears --fix and --fix-soft2)\n"
 #ifdef ALLOW_AGGRESSIVE
 "--aggressive               More CPU for more messages (two bits fixes, ...)\n"
 #endif
@@ -1440,10 +1779,8 @@ void showHelp(void) {
 "--stats                    With --ifile print stats at exit. No other output\n"
 "--stats-range              Collect/show range histogram\n"
 "--stats-every <seconds>    Show and reset stats every <seconds> seconds\n"
-"--onlyaddr                 Show only ICAO addresses (testing purposes)\n"
 "--metric                   Use metric units (meters, km/h, ...)\n"
 "--hae                      Show altitudes as HAE (with H suffix) when available\n"
-"--snip <level>             Strip IQ file removing samples < level\n"
 "--debug <flags>            Debug mode (verbose), see README for details\n"
 "--quiet                    Disable output to stdout. Use for daemon applications\n"
 "--show-only <addr>         Show only messages from the given ICAO on stdout\n"
@@ -1461,12 +1798,44 @@ void showHelp(void) {
 "--rspdx-antenna-portA      Select Antenna Port A on RSPdx (default Antenna Port B)\n"
 "--rspduo-tuner1            Select Tuner 1 on RSPduo (default Tuner 2 if Master or Single Tuner)\n"
 "--rspduo-single            Use Single Tuner mode for RSPduo if available (default Master/Slave mode)\n"
-"--adsbMode                 Set SDRplay ADSB mode (default 1 for ZIF and 2 for LIF)\n"
+"--adsbMode <0-3>           Set SDRplay ADSB mode (default 1 for ZIF, 2 for RSPduo LIF)\n"
+"--rsp-lna-state <N>        Set SDRplay LNA state (0..max for device; RSP1B: 0..8 at 1090 MHz)\n"
+"--rsp-ifgr <20-59>         Set SDRplay IF gain reduction in dB (default: 20)\n"
+"--rsp-gain-mode <mode>     Set SDRplay gain mode: manual, auto, or auto-dynamic (default: auto, or manual if LNA/IFGR given)\n"
 "--enable-biasT             Enable BiasT network on RSP2/RSPdx Antenna Port B or RSP1A or RSPduo Tuner 2\n"
 "--disable-broadcast-notch  Disable Broadcast notch filter (RSP1A/RSP2/RSPdx/RSPduo)\n"
 "--disable-dab-notch        Disable DAB notch filter (RSP1A/RSPdx/RSPduo)\n"
 #endif
-"--help                     Show this help\n"
+"--help                     Show the main options\n"
+"--help-all                 Show this complete list\n"
+"\n"
+"Development and testing options (not needed for normal use):\n"
+"--fix-soft2                Enable experimental 8 MHz soft-decision 2-bit recovery (requires --fix)\n"
+"--no-fix-soft2             Disable 8 MHz soft-decision 2-bit recovery (default)\n"
+"--no-crc-check             Disable messages with broken CRC (discouraged)\n"
+"--phase-enhance            Enable phase enhancement\n"
+"--soft2-8m <mode>          With --fix-soft2: legacy (default), margin4/5/6, shape4/5/6, overlap4/5/6 or phys6 (experimental)\n"
+"--soft1-guard              Experimental physical confidence guard on 8 MHz DF17/18 1-bit fixes (default off)\n"
+"--no-soft1-guard           Disable 8 MHz DF17/18 1-bit physical confidence guard (default)\n"
+"--filter-8m <name>         Experimental weights: uniform (default), center2, center3\n"
+"--phase-8m <n>             Phase radius: 1 (default), 2 (strict clean known DF17 fallback)\n"
+"--stats-8m                 Include 8 MHz calibration counters in --stats\n"
+"--preamble-single          Experimental 8 MHz single-interference preamble (default off)\n"
+"--no-preamble-single       Use only the original strict preamble detector\n"
+"--preamble-contrast <n>   8 MHz pulse level over quiet slots, in percent, 110..300 (default: 150)\n"
+"--preamble-contrast-adaptive     Enable adaptive 8 MHz contrast shedding on samples_dropped (default)\n"
+"--no-preamble-contrast-adaptive  Keep fixed 8 MHz preamble contrast even on samples_dropped\n"
+"--weak-detect <mode>       8 MHz V1 weak-signal preamble detector: none (default, V1.1.0) or p5_iq_hybrid (experimental)\n"
+"--demod <v2|v1>            8 MHz demodulator: v2 (default, coherent A5 + RF memory + SIC) or v1 (legacy demod_8000)\n"
+"--v2-arch <arch>           V2 8 MHz architecture: a5 (default), a1..a6, or none (legacy V1)\n"
+"--v2-soft-quality <n>      Minimum signal quality for V2 multi-bit repairs, 0..1000 (default: 600, 0 = no check)\n"
+"--v2-stats                 Print detailed V2 coherent/SIC internal counters at exit\n"
+"--v2-frame-log <file>      Write every V2 message with its corrected bit count and repair method\n"
+"--position-confirm <n>     Agreeing positions required before JSON lat/lon is published, 1..21 (default: 3)\n"
+"--debug-alt                Log rate-limited altitude jump decisions to stderr\n"
+"--net-verbatim             Do not apply CRC corrections to messages we forward; send unchanged\n"
+"--onlyaddr                 Show only ICAO addresses (testing purposes)\n"
+"--snip <level>             Strip IQ file removing samples < level\n"
 "\n"
 "ADSB Modes 0 = ADSB_DECIMATION, 1 = ADSB_NO_DECIMATION_LOWPASS, 2 = ADSB_NO_DECIMATION_BANDPASS_2MHZ\n"
 "           3 = ADSB_NO_DECIMATION_BANDPASS_3MHZ\n"
@@ -1496,12 +1865,86 @@ static void display_total_stats(void)
 // perform tasks we need to do continuously, like accepting new clients
 // from the net, refreshing the screen in interactive mode, and so forth
 //
+#ifdef SDRPLAY
+static int sdrplay_ag_ack_cb(void *ctx, int tuner) {
+    MODES_NOTUSED(ctx);
+    sdrplay_api_ErrT err = sdrplay_api_Update(chosenDev->dev,
+                                              (sdrplay_api_TunerSelectT)tuner,
+                                              sdrplay_api_Update_Ctrl_OverloadMsgAck,
+                                              sdrplay_api_Update_Ext1_None);
+    return (err == sdrplay_api_Success) ? 0 : (int)err;
+}
+
+static int sdrplay_ag_set_ifgr_cb(void *ctx, int new_ifgr) {
+    MODES_NOTUSED(ctx);
+    int old_ifgr = chParams->tunerParams.gain.gRdB;
+    chParams->tunerParams.gain.gRdB = new_ifgr;
+    sdrplay_api_ErrT err = sdrplay_api_Update(chosenDev->dev,
+                                              chosenDev->tuner,
+                                              sdrplay_api_Update_Tuner_Gr,
+                                              sdrplay_api_Update_Ext1_None);
+    if (err == sdrplay_api_Success) {
+        Modes.gr = new_ifgr;
+        Modes.rsp_ifgr = new_ifgr;
+        return 0;
+    }
+    chParams->tunerParams.gain.gRdB = old_ifgr;
+    return (int)err;
+}
+
+static void sdrplay_ag_log_cb(void *ctx, const char *msg) {
+    MODES_NOTUSED(ctx);
+    log_with_timestamp("%s", msg);
+}
+
+static void sdrplayAutogainPeriodic(void) {
+    if (Modes.rsp_gain_mode != RSP_GAIN_MODE_AUTO_DYNAMIC) {
+        return;
+    }
+    if (!__atomic_load_n(&sdrplay_device_active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    pthread_mutex_lock(&sdrplay_api_mutex);
+    if (__atomic_load_n(&sdrplay_device_active, __ATOMIC_ACQUIRE) &&
+        sdrplayAutogainState.initialized &&
+        chosenDev != NULL &&
+        chParams != NULL) {
+        uint64_t now_ms = 0ULL;
+        if (rsp_monotonic_ms_checked(&now_ms) != 0) {
+            sdrplayAutogainState.clock_ok = 0;
+            sdrplayAutogainState.recovery_quiet_start_ms = 0;
+            if (!sdrplayAutogainState.clock_error_logged) {
+                sdrplayAutogainState.clock_error_logged = 1;
+                log_with_timestamp("SDRplay auto-dynamic: CLOCK_MONOTONIC failed; gain recovery disabled");
+            }
+        }
+        rsp_autogain_ops_t ops;
+        ops.ack_overload = sdrplay_ag_ack_cb;
+        ops.set_ifgr     = sdrplay_ag_set_ifgr_cb;
+        ops.log_msg      = sdrplay_ag_log_cb;
+        ops.ctx          = NULL;
+        rsp_autogain_step(&sdrplayAutogainState,
+                          &ag_event_queue,
+                          &ag_ack_queue,
+                          &ag_window_acc,
+                          now_ms,
+                          &ops);
+    }
+    pthread_mutex_unlock(&sdrplay_api_mutex);
+}
+#endif
+
 void backgroundTasks(void) {
     static uint64_t next_stats_display;
     static uint64_t next_stats_update;
     static uint64_t next_json, next_history;
 
     uint64_t now = mstime();
+
+#ifdef SDRPLAY
+    sdrplayAutogainPeriodic();
+#endif
 
     icaoFilterExpire();
     trackPeriodicUpdate();
@@ -1678,7 +2121,12 @@ int main(int argc, char **argv) {
         int more = j+1 < argc; // There are more arguments
 
         if (!strcmp(argv[j],"--device-index") && more) {
+            free(Modes.dev_name);
             Modes.dev_name = strdup(argv[++j]);
+            if (!Modes.dev_name) {
+                fprintf(stderr, "Failed to allocate memory for --device-index\n");
+                exit(1);
+            }
 #ifdef SDRPLAY
         } else if (!strcmp(argv[j],"--dev-sdrplay")) {
             Modes.use_sdrplay = 1; Modes.use_rtlsdr = 0;
@@ -1690,7 +2138,12 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[j],"--freq") && more) {
             Modes.freq = (int) strtoll(argv[++j],NULL,10);
         } else if (!strcmp(argv[j],"--ifile") && more) {
+            free(Modes.filename);
             Modes.filename = strdup(argv[++j]);
+            if (!Modes.filename) {
+                fprintf(stderr, "Failed to allocate memory for --ifile\n");
+                exit(1);
+            }
             Modes.use_sdrplay = 0; Modes.use_rtlsdr = 0;
         } else if (!strcmp(argv[j],"--iformat") && more) {
             ++j;
@@ -1713,6 +2166,11 @@ int main(int argc, char **argv) {
             Modes.nfix_crc = 1;
         } else if (!strcmp(argv[j],"--no-fix")) {
             Modes.nfix_crc = 0;
+            Modes.fix_soft2 = 0;
+        } else if (!strcmp(argv[j],"--fix-soft2")) {
+            Modes.fix_soft2 = 1;
+        } else if (!strcmp(argv[j],"--no-fix-soft2")) {
+            Modes.fix_soft2 = 0;
         } else if (!strcmp(argv[j],"--no-crc-check")) {
             Modes.check_crc = 0;
         } else if (!strcmp(argv[j],"--phase-enhance")) {
@@ -1761,6 +2219,8 @@ int main(int argc, char **argv) {
             Modes.net_sndbuf_size = atoi(argv[++j]);
         } else if (!strcmp(argv[j],"--net-verbatim")) {
             Modes.net_verbatim = 1;
+        } else if (!strcmp(argv[j],"--net-send-all")) {
+            Modes.net_send_all = 1;
         } else if (!strcmp(argv[j],"--forward-mlat")) {
             Modes.forward_mlat = 1;
         } else if (!strcmp(argv[j],"--onlyaddr")) {
@@ -1820,6 +2280,9 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[j],"--help")) {
             showHelp();
             exit(0);
+        } else if (!strcmp(argv[j],"--help-all")) {
+            showHelpAll();
+            exit(0);
         } else if (!strcmp(argv[j],"--ppm") && more) {
             Modes.ppm_error = atoi(argv[++j]);
         } else if (!strcmp(argv[j],"--quiet")) {
@@ -1831,6 +2294,164 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[j],"--interactive-rtl1090")) {
             Modes.interactive = 1;
             Modes.interactive_rtl1090 = 1;
+        } else if (!strcmp(argv[j],"--soft2-8m") && more) {
+            const char *mode = argv[++j];
+            const char *suffix = NULL;
+            Modes.soft2_shape = 0;
+            if (!strcmp(mode, "phys6")) {
+                Modes.soft2_shape = 3;
+                Modes.soft2_candidates = 6;
+            } else {
+                if (!strncmp(mode, "margin", 6)) {
+                    suffix = mode + 6;
+                } else if (!strncmp(mode, "shape", 5)) {
+                    suffix = mode + 5;
+                    Modes.soft2_shape = 1;
+                } else if (!strncmp(mode, "overlap", 7)) {
+                    suffix = mode + 7;
+                    Modes.soft2_shape = 2;
+                }
+                if (!strcmp(mode, "legacy")) {
+                    Modes.soft2_candidates = 0;
+                } else if (suffix && strlen(suffix) == 1 && strchr("456", *suffix)) {
+                    Modes.soft2_candidates = *suffix - '0';
+                } else {
+                    fprintf(stderr, "Invalid --soft2-8m (expected legacy, margin4/5/6, shape4/5/6, overlap4/5/6 or phys6)\n");
+                    exit(1);
+                }
+            }
+        } else if (!strcmp(argv[j],"--soft1-guard")) {
+            Modes.soft1_guard = 1;
+        } else if (!strcmp(argv[j],"--no-soft1-guard")) {
+            Modes.soft1_guard = 0;
+        } else if (!strcmp(argv[j],"--filter-8m") && more) {
+            const char *name = argv[++j];
+            if (!strcmp(name, "uniform")) Modes.filter_extra = 0;
+            else if (!strcmp(name, "center2")) Modes.filter_extra = 1;
+            else if (!strcmp(name, "center3")) Modes.filter_extra = 2;
+            else {
+                fprintf(stderr, "Invalid --filter-8m (expected uniform, center2 or center3)\n");
+                return 1;
+            }
+        } else if (!strcmp(argv[j],"--phase-8m") && more) {
+            const char *radius = argv[++j];
+            if (strcmp(radius, "1") && strcmp(radius, "2")) {
+                fprintf(stderr, "Invalid --phase-8m (expected 1 or 2)\n");
+                return 1;
+            }
+            Modes.phase_wide = radius[0] == '2';
+        } else if (!strcmp(argv[j],"--stats-8m")) {
+            Modes.stats_8m = 1;
+        } else if (!strcmp(argv[j],"--preamble-single")) {
+            Modes.preamble_single = 1;
+        } else if (!strcmp(argv[j],"--no-preamble-single")) {
+            Modes.preamble_single = 0;
+        } else if (!strcmp(argv[j],"--preamble-contrast") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') ||
+                val < D8M_PREAMBLE_CONTRAST_MIN || val > D8M_PREAMBLE_CONTRAST_MAX) {
+                fprintf(stderr, "Invalid value '%s' for --preamble-contrast (expected %d..%d percent, default %d).\n\n",
+                        arg, D8M_PREAMBLE_CONTRAST_MIN, D8M_PREAMBLE_CONTRAST_MAX,
+                        D8M_PREAMBLE_CONTRAST_DEFAULT);
+                showHelp();
+                exit(1);
+            }
+            Modes.preamble_contrast = (int)val;
+        } else if (!strcmp(argv[j],"--preamble-contrast-adaptive")) {
+            Modes.preamble_contrast_adaptive = 1;
+        } else if (!strcmp(argv[j],"--no-preamble-contrast-adaptive")) {
+            Modes.preamble_contrast_adaptive = 0;
+        } else if (!strcmp(argv[j],"--weak-detect") && more) {
+            const char *mode = argv[++j];
+            if (!strcmp(mode, "none")) Modes.weak_detect = 0;
+            else if (!strcmp(mode, "p5_iq_hybrid")) Modes.weak_detect = 1;
+            else {
+                fprintf(stderr, "Invalid value '%s' for --weak-detect (expected none or p5_iq_hybrid).\n\n", mode);
+                return 1;
+            }
+        } else if (!strcmp(argv[j],"--demod") && more) {
+            const char *dm = argv[++j];
+            if (!strcmp(dm, "v2")) {
+                Modes.demod_v2_select = 1;
+                if (Modes.v2_arch == V2_ARCH_NONE)
+                    Modes.v2_arch = V2_ARCH_A5_SIC_RFMEM;
+            } else if (!strcmp(dm, "v1")) {
+                Modes.demod_v2_select = 0;
+                Modes.v2_arch = V2_ARCH_NONE;
+            } else {
+                fprintf(stderr, "Invalid value '%s' for --demod (expected v2 or v1).\n\n", dm);
+                return 1;
+            }
+        } else if (!strcmp(argv[j],"--v2-arch") && more) {
+            const char *a = argv[++j];
+            if (!strcmp(a, "none")) {
+                Modes.demod_v2_select = 0;
+                Modes.v2_arch = V2_ARCH_NONE;
+            } else if (!strcmp(a, "a1")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A1_COHCHIP;
+            } else if (!strcmp(a, "a2")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A2_DIFFPRE;
+            } else if (!strcmp(a, "a3")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A3_SUBBAND;
+            } else if (!strcmp(a, "a4")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A4_PHASETRK;
+            } else if (!strcmp(a, "a5")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A5_SIC_RFMEM;
+            } else if (!strcmp(a, "a6")) {
+                Modes.demod_v2_select = 1;
+                Modes.v2_arch = V2_ARCH_A6_FUSION;
+            } else {
+                fprintf(stderr, "Invalid value '%s' for --v2-arch (expected none, a1, a2, a3, a4, a5, or a6).\n\n", a);
+                return 1;
+            }
+        } else if (!strcmp(argv[j],"--v2-rate") && more) {
+            Modes.v2_rate = atoi(argv[++j]);
+        } else if (!strcmp(argv[j],"--v2-no-soft")) {
+            Modes.v2_no_soft = 1;
+        } else if (!strcmp(argv[j],"--v2-soft-quality") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') || val < 0 || val > 1000) {
+                fprintf(stderr, "Invalid value '%s' for --v2-soft-quality (expected 0..1000, default %d).\n\n",
+                        arg, V2_SOFT_QUALITY_DEFAULT);
+                showHelp();
+                exit(1);
+            }
+            Modes.v2_soft_quality = (int)val;
+        } else if (!strcmp(argv[j],"--v2-no-sic")) {
+            Modes.v2_no_sic = 1;
+        } else if (!strcmp(argv[j],"--v2-no-rfmem")) {
+            Modes.v2_no_rfmem = 1;
+        } else if (!strcmp(argv[j],"--v2-no-diffpre")) {
+            Modes.v2_no_diffpre = 1;
+        } else if (!strcmp(argv[j],"--v2-no-chirp")) {
+            Modes.v2_no_chirp = 1;
+        } else if (!strcmp(argv[j],"--v2-stats")) {
+            Modes.v2_stats = 1;
+        } else if (!strcmp(argv[j],"--v2-frame-log") && more) {
+            Modes.v2_frame_log = argv[++j];
+        } else if (!strcmp(argv[j],"--position-confirm") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') ||
+                val < 1 || val > TRACK_CONFIRM_MAX) {
+                fprintf(stderr, "Invalid value '%s' for --position-confirm (expected 1..%d, default %d).\n\n",
+                        arg, TRACK_CONFIRM_MAX, TRACK_CONFIRM_DEFAULT);
+                showHelp();
+                exit(1);
+            }
+            Modes.position_confirm = (int)val;
+        } else if (!strcmp(argv[j],"--debug-alt")) {
+            Modes.debug_alt = 1;
         } else if (!strcmp(argv[j],"--oversample")) {
             Modes.oversample = 1;
 #ifdef SDRPLAY
@@ -1850,8 +2471,54 @@ int main(int argc, char **argv) {
             Modes.Dxantenna_port = sdrplay_api_RspDx_ANTENNA_A;
         } else if (!strcmp(argv[j], "--rspduo-tuner1")) {
             Modes.tuner = sdrplay_api_Tuner_A;
-        } else if (!strcmp(argv[j], "--adsbMode")) {
-            Modes.adsbMode = atoi(argv[++j]);
+        } else if (!strcmp(argv[j], "--adsbMode") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') || val < 0 || val > 3) {
+                fprintf(stderr, "Invalid value '%s' for --adsbMode (expected 0, 1, 2, or 3).\n\n", arg);
+                showHelp();
+                exit(1);
+            }
+            Modes.adsbMode = (int)val;
+            Modes.adsbModeExplicit = 1;
+        } else if (!strcmp(argv[j], "--rsp-lna-state") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') || val < 0 || val > 18) {
+                fprintf(stderr, "Invalid value '%s' for --rsp-lna-state (expected 0..18; exact max depends on RSP model at 1090 MHz).\n\n", arg);
+                showHelp();
+                exit(1);
+            }
+            Modes.rsp_lna_state = (int)val;
+            Modes.rsp_lna_state_explicit = 1;
+        } else if (!strcmp(argv[j], "--rsp-ifgr") && more) {
+            char *endptr = NULL;
+            const char *arg = argv[++j];
+            long val = strtol(arg, &endptr, 10);
+            if (*arg == '\0' || (endptr && *endptr != '\0') || val < RSP_IFGR_MIN || val > RSP_IFGR_MAX) {
+                fprintf(stderr, "Invalid value '%s' for --rsp-ifgr (expected %d..%d).\n\n",
+                        arg, RSP_IFGR_MIN, RSP_IFGR_MAX);
+                showHelp();
+                exit(1);
+            }
+            Modes.rsp_ifgr = (int)val;
+            Modes.rsp_ifgr_explicit = 1;
+        } else if (!strcmp(argv[j], "--rsp-gain-mode") && more) {
+            const char *arg = argv[++j];
+            if (!strcmp(arg, "manual")) {
+                Modes.rsp_gain_mode = RSP_GAIN_MODE_MANUAL;
+            } else if (!strcmp(arg, "auto")) {
+                Modes.rsp_gain_mode = RSP_GAIN_MODE_AUTO;
+            } else if (!strcmp(arg, "auto-dynamic")) {
+                Modes.rsp_gain_mode = RSP_GAIN_MODE_AUTO_DYNAMIC;
+            } else {
+                fprintf(stderr, "Invalid value '%s' for --rsp-gain-mode (expected 'manual', 'auto', or 'auto-dynamic').\n\n", arg);
+                showHelp();
+                exit(1);
+            }
+            Modes.rsp_gain_mode_explicit = 1;
         } else if (!strcmp(argv[j], "--rspduo-single")) {
             Modes.mode = sdrplay_api_RspDuoMode_Single_Tuner;
         } else if (!strcmp(argv[j], "--rsp-device-serNo")) {
@@ -1874,9 +2541,9 @@ int main(int argc, char **argv) {
 #endif
         } else {
             fprintf(stderr,
-                "Unknown or not enough arguments for option '%s'.\n\n",
+                "Unknown or not enough arguments for option '%s'.\n"
+                "Use --help for the main options or --help-all for the complete list.\n",
                 argv[j]);
-            showHelp();
             exit(1);
         }
     }
@@ -1930,6 +2597,11 @@ int main(int argc, char **argv) {
     }
     if (Modes.net) modesInitNet();
 
+    if (Modes.v2_frame_log && v2_open_frame_log(Modes.v2_frame_log) < 0) {
+        perror("Opening V2 frame log");
+        exit(1);
+    }
+
     // init stats:
     Modes.stats_current.start = Modes.stats_current.end =
         Modes.stats_alltime.start = Modes.stats_alltime.end =
@@ -1965,7 +2637,12 @@ int main(int argc, char **argv) {
 
         pthread_mutex_lock(&Modes.data_mutex);
 
-        pthread_create(&Modes.reader_thread, NULL, readerThreadEntryPoint, NULL);
+        int reader_error = pthread_create(&Modes.reader_thread, NULL, readerThreadEntryPoint, NULL);
+        if (reader_error) {
+            fprintf(stderr, "Cannot start input thread: %s\n", strerror(reader_error));
+            Modes.input_error = 1;
+            Modes.exit = 1;
+        }
 
 
         while (Modes.exit == 0) {
@@ -2005,7 +2682,9 @@ int main(int argc, char **argv) {
                 // stuff at the same time.
                 pthread_mutex_unlock(&Modes.data_mutex);
 
-                if (Modes.oversample) {
+                if (Modes.v2_arch > 0) {
+                    demodulate_v2(buf);
+                } else if (Modes.oversample) {
                     if (Modes.use_rtlsdr)
                         demodulate2400(buf);
                     else
@@ -2036,9 +2715,12 @@ int main(int argc, char **argv) {
             pthread_mutex_lock(&Modes.data_mutex);
         }
 
+        // The file reader may be asleep on a full FIFO when a signal arrives.
+        pthread_cond_broadcast(&Modes.data_cond);
         pthread_mutex_unlock(&Modes.data_mutex);
 
-        pthread_join(Modes.reader_thread,NULL);     // Wait on reader thread exit
+        if (!reader_error)
+            pthread_join(Modes.reader_thread, NULL);
 
 
         pthread_cond_destroy(&Modes.data_cond);     // Thread cleanup - only after the reader thread is dead!
@@ -2050,9 +2732,29 @@ int main(int argc, char **argv) {
     // If --stats were given, print statistics
     if (Modes.stats) {
         display_total_stats();
+        writeJsonToFile("stats.json", generateStatsJson);
     }
+    if (Modes.v2_stats && Modes.v2_arch > 0) {
+        v2_print_stats();
+    }
+    int frame_log_error = v2_close_frame_log();
+    if (frame_log_error)
+        log_with_timestamp("Error: could not write the whole V2 frame log.");
 
     cleanup_converter(Modes.converter_state);
+    modesChecksumCleanup();
+    for (j = 0; j < MODES_MAG_BUFFERS; ++j) {
+        free(Modes.mag_buffers[j].iq_data);
+        Modes.mag_buffers[j].iq_data = NULL;
+    }
+    free(Modes.dev_name);
+    Modes.dev_name = NULL;
+    free(Modes.filename);
+    Modes.filename = NULL;
+    if (Modes.input_error || Modes.json_write_error || frame_log_error) {
+        log_with_timestamp("Exiting with errors.");
+        return 1;
+    }
     log_with_timestamp("Normal exit.");
 
 //#ifndef _WIN32

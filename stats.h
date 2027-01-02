@@ -2,6 +2,8 @@
 //
 // stats.c: statistics structures and prototypes.
 //
+// Modifications: 2026-12-27 to 2027-01-02 by Dipfun (see CHANGELOG.md).
+//
 // Copyright (c) 2015 Oliver Jowett <oliver@mutability.co.uk>
 //
 // This file is free software: you may copy, redistribute and/or modify it  
@@ -50,12 +52,18 @@
 #ifndef DUMP1090_STATS_H
 #define DUMP1090_STATS_H
 
+// Largest number of bits a V2 soft repair may correct.
+#define MODES_V2_MAX_FIX 5
+
 struct stats {
     uint64_t start;
     uint64_t end;
 
     // Mode S demodulator counts:
     uint32_t demod_preambles;
+    uint32_t df17_8m[3]; // accepted by corrected bit count
+    uint32_t v2_corrected[MODES_V2_MAX_FIX+1]; // V2 frames by exact corrected bit count
+    uint32_t wide_trials, wide_accepted, wide_conflicts;
     uint32_t demod_rejected_bad;
     uint32_t demod_rejected_unknown_icao;
     uint32_t demod_accepted[MODES_MAX_BITERRORS+1];
@@ -97,6 +105,10 @@ struct stats {
 
     // network:
     uint32_t http_requests;
+    // messages for network clients, by corrected bit count
+    uint32_t net_sent[MODES_V2_MAX_FIX+1];
+    uint32_t net_unverifiable[MODES_V2_MAX_FIX+1];
+    uint32_t net_inconsistent[MODES_V2_MAX_FIX+1];
 
     // CPR decoding:
     unsigned int cpr_surface;
@@ -113,10 +125,14 @@ struct stats {
     unsigned int cpr_local_aircraft_relative;
     unsigned int cpr_local_receiver_relative;
     unsigned int cpr_filtered;
+    unsigned int cpr_soft2_rejected;
 
-    // number of altitude messages ignored because
-    // we had a recent DF17/18 altitude
+    // number of altitude messages ignored (source priority, pending, or jump rejection)
     unsigned int suppressed_altitude_messages;
+    unsigned int altitude_rejected_source;
+    unsigned int altitude_pending;
+    unsigned int altitude_rejected_jump;
+    unsigned int altitude_confirmed;
 
     // aircraft:
     // total "new" aircraft (i.e. not seen in the last 30 or 300s)
